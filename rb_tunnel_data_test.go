@@ -246,31 +246,48 @@ func TestTunnelAcceptsDataBeforeFirstArrival(t *testing.T) {
 	expectPayload(t, tr, c)
 }
 
-// Un datagrama sin respuesta se repite byte a byte, y deja de repetirse al
-// terminar la fase.
-func TestTunnelResendsUnanswered(t *testing.T) {
+// Un datagrama se repite identico hasta que el timbre lo confirma, y solo hasta
+// entonces.
+func TestTunnelResendsUntilAcked(t *testing.T) {
 	tr, bell := newTestTunnel(t)
-	tr.keepUnanswered = true
-	tr.mu.Lock()
-	tr.sendWrappedConnect()
-	tr.mu.Unlock()
 	buf := make([]byte, 2048)
-	read := func(d time.Duration) []byte {
-		bell.SetReadDeadline(time.Now().Add(d))
+	read := func() []byte {
+		bell.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 		n, _, err := bell.ReadFromUDP(buf)
 		if err != nil {
 			return nil
 		}
 		return append([]byte(nil), buf[:n]...)
 	}
-	first := read(time.Second)
-	_ = tr.whileResending(func() error {
-		if again := read(2 * time.Second); !bytes.Equal(first, again) || first == nil {
-			t.Errorf("la repeticion no es identica")
-		}
-		return nil
-	})
-	if extra := read(3 * resendEvery); extra != nil {
-		t.Fatalf("sigue repitiendo tras la respuesta")
+	now := time.Now()
+	tr.mu.Lock()
+	tr.laneLocalID = 1000
+	tr.sendWrappedConnect()
+	half := tr.laneLocalID
+	tr.sendWrappedData([]byte("orden"), 2, rbDataTag)
+	end := tr.laneLocalID
+	tr.resendDue(now.Add(resendEvery / 2))
+	tr.mu.Unlock()
+	first, second := read(), read()
+	if first == nil || second == nil || read() != nil {
+		t.Fatal("deberian salir dos y ninguno repetido")
+	}
+	ack := func(id uint32) []byte { return buildRbControl(0, 0, 5, id, ctrlEstablished) }
+
+	feedDatagram(tr, ack(half))
+	tr.mu.Lock()
+	tr.resendDue(now.Add(2 * resendEvery))
+	tr.mu.Unlock()
+	if got := read(); !bytes.Equal(got, second) || read() != nil {
+		t.Fatal("solo se repite lo no confirmado, y tal cual")
+	}
+	// Un ACK de algo que no se ha mandado no es de este flujo.
+	feedDatagram(tr, ack(end+500))
+	if len(tr.txQueue) != 1 {
+		t.Fatalf("quedan %d", len(tr.txQueue))
+	}
+	feedDatagram(tr, ack(end))
+	if len(tr.txQueue) != 0 {
+		t.Fatalf("quedan %d tras confirmarlo", len(tr.txQueue))
 	}
 }

@@ -90,7 +90,6 @@ func openOver(cfg config, s *remoteSession, key []byte, password string, deadlin
 		return -1, s.close, notSent(fmt.Errorf("sin peer para el tunel"))
 	}
 	tun := newRbTunnel(s.conn, s.probe.peer, s.sessionFlag, key, password, cfg.channel, cfg.stream)
-	tun.keepUnanswered = true
 	tun.start()
 	hang = func() {
 		tun.hangUp()
@@ -114,15 +113,10 @@ func openOver(cfg config, s *remoteSession, key []byte, password string, deadlin
 func openQuii(tun *rbTunnel, wait time.Duration) error {
 	// El setup lo manda el propio tunel en cuanto el timbre le asigna canal; aqui
 	// solo se espera el identificador y la respuesta.
-	var setup []byte
-	err := tun.whileResending(func() error {
-		if _, err := tun.awaitQuiiDestID(wait); err != nil {
-			return err
-		}
-		var err error
-		setup, err = waitQuiiSetup(tun.incoming(), wait)
+	if _, err := tun.awaitQuiiDestID(wait); err != nil {
 		return err
-	})
+	}
+	setup, err := waitQuiiSetup(tun.incoming(), wait)
 	if err != nil {
 		return err
 	}
@@ -166,16 +160,11 @@ func sendUnlock(cfg config, tun *rbTunnel, key []byte, deadline time.Time, wait 
 		return -1, notSent(err)
 	}
 
-	rc := -1
-	err = tun.whileResending(func() error {
-		resp, err := waitUnlockReply(tun.incoming(), key, wait)
-		if err != nil {
-			return err
-		}
-		rc, err = unlockResult(resp)
-		return err
-	})
-	return rc, err
+	resp, err := waitUnlockReply(tun.incoming(), key, wait)
+	if err != nil {
+		return -1, fmt.Errorf("%w (%s)", err, tun.txState())
+	}
+	return unlockResult(resp)
 }
 
 // waitUnlockReply espera la respuesta a la orden 4 entre lo demas que llegue.

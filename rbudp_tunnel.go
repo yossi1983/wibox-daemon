@@ -71,8 +71,8 @@ type rbTunnel struct {
 	rxPending            map[uint32][]byte
 	rxGapSince           time.Time
 	rxFirstID            uint32
-	txUnanswered         [][]byte
-	keepUnanswered       bool
+	txQueue              []rbSent
+	txResent             int
 	lastRx               time.Time
 	rxStatus             map[uint32]int
 	connectID            uint32
@@ -185,7 +185,7 @@ func (t *rbTunnel) hangUp() bool {
 				return true
 			}
 		case <-deadline:
-			log.Printf("tunel: colgado enviado, sin confirmacion")
+			log.Printf("tunel: colgado enviado, sin confirmacion (%s)", t.txState())
 			return false
 		}
 	}
@@ -214,43 +214,61 @@ func (t *rbTunnel) awaitQuiiDestID(timeout time.Duration) (uint32, error) {
 	return 0, fmt.Errorf("el timbre no asigno destino KCP en %s", timeout)
 }
 
-// resendEvery es la espera antes de repetir lo que no ha tenido respuesta.
-const resendEvery = 350 * time.Millisecond
+// rbSent es un datagrama con datos que el timbre no ha confirmado todavia.
+type rbSent struct {
+	end   uint32 // primer identificador detras de sus datos
+	pkt   []byte
+	at    time.Time
+	tries int
+}
 
-// whileResending ejecuta wait repitiendo mientras tanto los paquetes de esta
-// fase. Van identicos, con su misma secuencia: el timbre descarta el repetido si
-// el primero llego. Es UDP por un rele, y sin esto un datagrama perdido cuesta
-// la apertura entera.
-func (t *rbTunnel) whileResending(wait func() error) error {
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		tick := time.NewTicker(resendEvery)
-		defer tick.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-t.stop:
-				return
-			case <-tick.C:
-				t.mu.Lock()
-				for _, p := range t.txUnanswered {
-					t.sendUDP(p)
-				}
-				t.mu.Unlock()
-			}
+// El protocolo es TCP con otro traje: el identificador local es el numero de
+// secuencia, el remoto el ACK acumulativo y la mitad alta del estado, la ventana.
+// Un datagrama nuestro que se pierde sin repetirse deja mudo el canal para
+// siempre: el timbre espera ese hueco y no entrega nada de lo que va detras, ni
+// los latidos ni la orden de apertura.
+const (
+	resendEvery = 350 * time.Millisecond
+	resendMax   = 3 * time.Second
+	rbFlagAck   = 0x0800
+)
+
+// handleAck retira lo confirmado. Se llama con el mutex tomado.
+func (t *rbTunnel) handleAck(ack uint32) {
+	if int32(ack-t.laneLocalID) > 0 {
+		return
+	}
+	n := 0
+	for n < len(t.txQueue) && int32(t.txQueue[n].end-ack) <= 0 {
+		n++
+	}
+	t.txQueue = t.txQueue[n:]
+}
+
+// resendDue repite lo que lleva demasiado sin confirmar, identico y con su misma
+// secuencia: si el primero llego, el timbre descarta el repetido.
+func (t *rbTunnel) resendDue(now time.Time) {
+	for i := range t.txQueue {
+		p := &t.txQueue[i]
+		wait := resendEvery << min(p.tries, 4)
+		if wait > resendMax {
+			wait = resendMax
 		}
-	}()
-	err := wait()
-	close(done)
-	wg.Wait()
+		if now.Sub(p.at) < wait {
+			continue
+		}
+		p.at = now
+		p.tries++
+		t.txResent++
+		t.sendUDP(p.pkt)
+	}
+}
+
+// txState resume el envio para las trazas.
+func (t *rbTunnel) txState() string {
 	t.mu.Lock()
-	t.txUnanswered = nil
-	t.mu.Unlock()
-	return err
+	defer t.mu.Unlock()
+	return fmt.Sprintf("sin confirmar=%d repetidos=%d", len(t.txQueue), t.txResent)
 }
 
 // --- envio (siempre con el mutex tomado) ---
@@ -266,9 +284,7 @@ func (t *rbTunnel) sendControl(status, word4, word8, localID, remoteID uint32) {
 func (t *rbTunnel) sendWrapped(inner, tag8 []byte, statusWord uint32) {
 	pkt := buildRbWrapped(inner, t.laneWord4, t.laneWord8, t.laneLocalID, t.laneRemoteID, statusWord, tag8)
 	t.sendUDP(pkt)
-	if t.keepUnanswered {
-		t.txUnanswered = append(t.txUnanswered, pkt)
-	}
+	t.txQueue = append(t.txQueue, rbSent{end: t.laneLocalID + uint32(len(inner)), pkt: pkt, at: time.Now()})
 	// El stack nativo avanza su id local con la longitud del interior.
 	t.laneLocalID += uint32(len(inner))
 }
@@ -314,6 +330,7 @@ func (t *rbTunnel) receiveLoop() {
 		n, _, err := t.conn.ReadFromUDP(buf)
 		t.mu.Lock()
 		t.skipLostGap(time.Now())
+		t.resendDue(time.Now())
 		t.mu.Unlock()
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -358,6 +375,9 @@ func (t *rbTunnel) handleDatagram(raw []byte) {
 		return
 	}
 	status := readU32(raw, 0x14)
+	if status&rbFlagAck != 0 {
+		t.handleAck(readU32(raw, 0x10))
+	}
 	// Volcado de los datagramas que no encajan en ningun tipo conocido: sin
 	// esto solo se ve el contador del estado y no que lleva dentro.
 	if debugOn() && t.dumpSamples < 12 {
@@ -931,20 +951,6 @@ func (t *rbTunnel) sendQuii(packet []byte) error {
 		return fmt.Errorf("sin destino KCP todavia")
 	}
 	t.sendWrappedData(packet, t.quiiNextSeq, rbDataTag)
-	t.quiiNextSeq++
-	return nil
-}
-
-// sendQuiiKept manda un paquete y lo deja anotado para whileResending.
-func (t *rbTunnel) sendQuiiKept(packet []byte) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.quiiDestID == 0 {
-		return fmt.Errorf("sin destino KCP todavia")
-	}
-	t.keepUnanswered = true
-	t.sendWrappedData(packet, t.quiiNextSeq, rbDataTag)
-	t.keepUnanswered = false
 	t.quiiNextSeq++
 	return nil
 }

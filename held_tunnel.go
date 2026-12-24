@@ -29,8 +29,9 @@ type heldTunnel struct {
 	tun   *rbTunnel
 	since time.Time
 	// beatAt es el ultimo latido QUII; quii, los paquetes QUII recibidos.
-	beatAt time.Time
-	quii   int
+	beatAt   time.Time
+	quii     int
+	loggedAt time.Time
 }
 
 func (h *heldTunnel) close() {
@@ -104,10 +105,15 @@ func (l *standbyLink) hold(every time.Duration) error {
 		quiet := h.silence()
 		if quiet < heldSilence {
 			h.beat()
+			if time.Since(h.loggedAt) >= time.Minute {
+				h.loggedAt = time.Now()
+				log.Printf("tunel montado: vivo %s, recibido %s, %s",
+					time.Since(h.since).Round(time.Second), h.census(), h.tun.txState())
+			}
 			return nil
 		}
 		lived := time.Since(h.since) - quiet
-		log.Printf("tunel montado: perdido tras %s, recibido %s", lived.Round(time.Second), h.census())
+		log.Printf("tunel montado: perdido tras %s, recibido %s, %s", lived.Round(time.Second), h.census(), h.tun.txState())
 		h.close()
 		l.setHeld(nil)
 		l.delayHeld(lived >= heldShort)
@@ -166,7 +172,6 @@ func (l *standbyLink) dialHeld() (*heldTunnel, error) {
 	}
 	tun := newRbTunnel(s.conn, s.probe.peer, s.sessionFlag, []byte(l.token.DataEncodeKey),
 		encodeDevicePassword(l.token.AuthCode), l.cfg.channel, l.cfg.stream)
-	tun.keepUnanswered = true
 	tun.lastRx, tun.rxStatus = time.Now(), map[uint32]int{}
 	tun.start()
 	h := &heldTunnel{s: s, tun: tun, since: time.Now()}
@@ -178,9 +183,6 @@ func (l *standbyLink) dialHeld() (*heldTunnel, error) {
 		h.close()
 		return nil, err
 	}
-	tun.mu.Lock()
-	tun.keepUnanswered = false
-	tun.mu.Unlock()
 	return h, nil
 }
 
@@ -209,9 +211,6 @@ func (l *standbyLink) openHeld(key []byte, deadline time.Time, dry bool) (rc int
 		}
 		err = fmt.Errorf("sin respuesta")
 	} else {
-		h.tun.mu.Lock()
-		h.tun.keepUnanswered = true
-		h.tun.mu.Unlock()
 		rc, err = sendUnlock(l.cfg, h.tun, key, deadline, heldTry)
 		if err == nil || rc == -10029 {
 			go func() {
@@ -221,7 +220,8 @@ func (l *standbyLink) openHeld(key []byte, deadline time.Time, dry bool) (rc int
 			return rc, true, err
 		}
 	}
-	log.Printf("tunel montado: no sirve (%v), callado %s, se monta otro", err, h.silence().Round(time.Millisecond))
+	log.Printf("tunel montado: no sirve tras %s (%v), callado %s, recibido %s, %s", time.Since(h.since).Round(time.Second),
+		err, h.silence().Round(time.Millisecond), h.census(), h.tun.txState())
 	h.close()
 	return -1, false, err
 }

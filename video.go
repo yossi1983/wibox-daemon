@@ -217,7 +217,6 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 	defer s.close()
 
 	t := newRbTunnel(s.conn, s.probe.peer, s.sessionFlag, key, password, cfg.channel, cfg.stream)
-	t.keepUnanswered = true
 	t.start()
 	defer t.close()
 	defer t.hangUp()
@@ -255,23 +254,17 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 			for len(transparent) > 0 {
 				<-transparent
 			}
-			if serr := t.sendQuiiKept(pkt); serr != nil {
+			if serr := t.sendQuii(pkt); serr != nil {
 				return -1, serr
 			}
 			var resp []byte
-			werr := t.whileResending(func() error {
-				select {
-				case resp = <-transparent:
-					return nil
-				case <-time.After(4 * time.Second):
-					// Esta sesion no contesta: se suelta para que la via directa
-					// encuentre el timbre libre.
-					abortOnce.Do(func() { close(abort) })
-					return fmt.Errorf("timeout esperando la respuesta de apertura")
-				}
-			})
-			if werr != nil {
-				return -1, werr
+			select {
+			case resp = <-transparent:
+			case <-time.After(4 * time.Second):
+				// Esta sesion no contesta: se suelta para que la via directa
+				// encuentre el timbre libre.
+				abortOnce.Do(func() { close(abort) })
+				return -1, fmt.Errorf("timeout esperando la respuesta de apertura (%s)", t.txState())
 			}
 			return unlockResult(resp)
 		}
@@ -294,21 +287,13 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 	// La respuesta del setup QUII (32 bytes EN CLARO) llega por el tunel. Hay
 	// que consumirla antes del play o el buffer queda desalineado y el
 	// descifrado de la cabecera siguiente da basura.
-	var setup []byte
-	err = t.whileResending(func() error {
-		if _, err := t.awaitQuiiDestID(4 * time.Second); err != nil {
-			return err
-		}
-		var err error
-		setup, err = waitQuiiSetup(t.incoming(), 4*time.Second)
+	if _, err := t.awaitQuiiDestID(4 * time.Second); err != nil {
 		return err
-	})
+	}
+	setup, err := waitQuiiSetup(t.incoming(), 4*time.Second)
 	if err != nil {
 		return err
 	}
-	t.mu.Lock()
-	t.keepUnanswered = false
-	t.mu.Unlock()
 	if setup[0] != 0xA9 {
 		return fmt.Errorf("setup QUII inesperado: 0x%02x", setup[0])
 	}
@@ -568,8 +553,8 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 							f.Width, f.Height, f.FPS, f.Codec, f.KeyFrame)
 					}
 					if videoFrames%100 == 0 {
-						log.Printf("video: %d frames (%d key) audio=%d censo NAL %v",
-							videoFrames, keyFrames, audioFrames, nalCensus)
+						log.Printf("video: %d frames (%d key) audio=%d censo NAL %v, %s",
+							videoFrames, keyFrames, audioFrames, nalCensus, t.txState())
 					}
 					if !waitTimer.Stop() {
 						select {
@@ -591,7 +576,7 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 			if videoFrames > 0 {
 				return fmt.Errorf("sin frames en %s tras %d frames", videoWait, videoFrames)
 			}
-			return fmt.Errorf("el timbre no emitio ningun frame en %s", videoWait)
+			return fmt.Errorf("el timbre no emitio ningun frame en %s (%s)", videoWait, t.txState())
 		}
 	}
 }
