@@ -41,6 +41,8 @@ WIBOX_LOCK_WAIT="$(value lock_wait)"
 WIBOX_WARM_SECONDS="$(value warm_seconds)"
 WIBOX_STANDBY="$(value standby_seconds)"
 WIBOX_STANDBY="${WIBOX_STANDBY:-60}"
+WIBOX_KEEP_ALIVE_UDP=0
+[ "$(value keep_alive_udp)" = "true" ] && WIBOX_KEEP_ALIVE_UDP=1
 WIBOX_FILLER_FILE=/data/filler.h264
 
 for required in WIBOX_ACCOUNT WIBOX_PASSWORD WIBOX_DEVICE_ID WIBOX_UNLOCK_PASSWORD; do
@@ -64,7 +66,7 @@ export WIBOX_VIDEO_MAX WIBOX_PLAY_RESENDS WIBOX_VIDEO_ALL_FRAMES WIBOX_OPEN_SETT
 export WIBOX_TRICKLE_MS WIBOX_LOCK_WAIT WIBOX_FILLER_FILE
 # Ventana caliente del directo: el daemon mantiene un consumo del RTSP para que
 # go2rtc no pare el productor (y con el el tunel) nada mas irse el espectador.
-export WIBOX_WARM_SECONDS WIBOX_STANDBY
+export WIBOX_WARM_SECONDS WIBOX_STANDBY WIBOX_KEEP_ALIVE_UDP
 export WIBOX_HA_URL WIBOX_HA_TOKEN WIBOX_HA_STREAM
 export WIBOX_MPEGTS
 

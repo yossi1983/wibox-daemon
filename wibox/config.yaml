@@ -45,6 +45,7 @@ options:
   lock_wait: 300
   warm_seconds: 180
   standby_seconds: 60
+  keep_alive_udp: false
 schema:
   account: str
   password: password
@@ -72,3 +73,4 @@ schema:
   lock_wait: int(0,3600)
   warm_seconds: int(0,3600)
   standby_seconds: int(0,600)?
+  keep_alive_udp: bool?
