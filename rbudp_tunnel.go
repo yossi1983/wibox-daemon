@@ -159,7 +159,8 @@ func (t *rbTunnel) awaitConnected(timeout time.Duration) error {
 
 // hangUp cuelga la sesion QUII con la orden transparente 1, la misma que en LAN.
 // Si se corta en seco el timbre sigue ocupado mas de un minuto y nadie mas del
-// edificio puede usarlo.
+// edificio puede usarlo. No se manda ademas el disconnect de KCP: medido, tras
+// el el timbre deja de contestar p2pconnect durante minutos.
 func (t *rbTunnel) hangUp() {
 	pkt, err := encryptPacket(t.key, 0xFE, []byte{0}, 1, 0, 0, 0, 0)
 	if err != nil || t.sendQuii(pkt) != nil {
@@ -179,12 +180,10 @@ func (t *rbTunnel) hangUp() {
 			})
 			if done {
 				log.Printf("tunel: sesion colgada, timbre libre")
-				t.disconnect()
 				return
 			}
 		case <-deadline:
 			log.Printf("tunel: colgado enviado, sin confirmacion")
-			t.disconnect()
 			return
 		}
 	}
@@ -211,15 +210,6 @@ func (t *rbTunnel) awaitQuiiDestID(timeout time.Duration) (uint32, error) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return 0, fmt.Errorf("el timbre no asigno destino KCP en %s", timeout)
-}
-
-// disconnect cierra el canal KCP, que es lo ultimo que queda abierto.
-func (t *rbTunnel) disconnect() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.quiiDestID != 0 {
-		t.sendWrapped(buildKcpDisconnect(rbSrcIDBase, t.quiiDestID), rbDataTag, rbWrappedStatus)
-	}
 }
 
 // resendEvery es la espera antes de repetir lo que no ha tenido respuesta.
