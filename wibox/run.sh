@@ -39,6 +39,8 @@ WIBOX_OPEN_SETTLE="$(value open_settle)"
 WIBOX_TRICKLE_MS="$(value trickle_ms)"
 WIBOX_LOCK_WAIT="$(value lock_wait)"
 WIBOX_WARM_SECONDS="$(value warm_seconds)"
+WIBOX_STANDBY="$(value standby_seconds)"
+WIBOX_STANDBY="${WIBOX_STANDBY:-20}"
 WIBOX_FILLER_FILE=/data/filler.h264
 
 for required in WIBOX_ACCOUNT WIBOX_PASSWORD WIBOX_DEVICE_ID WIBOX_UNLOCK_PASSWORD; do
@@ -62,7 +64,7 @@ export WIBOX_VIDEO_MAX WIBOX_PLAY_RESENDS WIBOX_VIDEO_ALL_FRAMES WIBOX_OPEN_SETT
 export WIBOX_TRICKLE_MS WIBOX_LOCK_WAIT WIBOX_FILLER_FILE
 # Ventana caliente del directo: el daemon mantiene un consumo del RTSP para que
 # go2rtc no pare el productor (y con el el tunel) nada mas irse el espectador.
-export WIBOX_WARM_SECONDS
+export WIBOX_WARM_SECONDS WIBOX_STANDBY
 export WIBOX_HA_URL WIBOX_HA_TOKEN WIBOX_HA_STREAM
 export WIBOX_MPEGTS
 
@@ -96,7 +98,7 @@ fi
 cat > "$G2R_CONFIG" <<'YAML'
 streams:
   wibox: exec:/usr/bin/wibox-daemon -video -video-audio#killsignal=2#killtimeout=15#starttimeout=300
-  wibox_sound: "ffmpeg:wibox#video=copy#audio=aac"
+  wibox_sound: exec:ffmpeg -v error -fflags nobuffer -flags low_delay -rtsp_flags prefer_tcp -timeout 300000000 -i rtsp://127.0.0.1:8556/wibox -c:v copy -c:a aac -rtsp_transport tcp -f rtsp {output}#killsignal=2#killtimeout=5#starttimeout=300
 api:
   listen: "127.0.0.1:1985"
 rtsp:
