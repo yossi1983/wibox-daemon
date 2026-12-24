@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"net"
 	"sync"
 	"time"
 )
@@ -56,12 +57,11 @@ func newStandbyLink(d *daemon) *standbyLink {
 
 func (l *standbyLink) run(every time.Duration, stop <-chan struct{}) {
 	for {
-		l.mu.Lock()
-		if err := l.maintain(every); err != nil {
+		if err := l.renew(); err != nil {
 			log.Printf("espera: %v", err)
-			l.dropLocked()
+		} else if err := l.ping(); err != nil {
+			log.Printf("espera: %v", err)
 		}
-		l.mu.Unlock()
 		select {
 		case <-stop:
 			l.mu.Lock()
@@ -80,41 +80,51 @@ func (l *standbyLink) dropLocked() {
 	}
 }
 
-// maintain renueva lo que haga falta y le pide al timbre que siga despierto.
-func (l *standbyLink) maintain(every time.Duration) error {
-	if l.token == nil || time.Since(l.tokenAt) > standbyTokenTTL {
-		if err := l.refreshToken(); err != nil {
-			return err
-		}
+// renew mantiene frescos discovery y token. El cloud a veces tarda medio minuto
+// en admitir que la sesion ha muerto, asi que se le pregunta sin el cerrojo: una
+// apertura no puede quedarse esperando a eso.
+func (l *standbyLink) renew() error {
+	if _, err := l.services(l.cfg); err != nil {
+		return err
 	}
+	l.mu.Lock()
+	fresh := l.token != nil && time.Since(l.tokenAt) < standbyTokenTTL
+	l.mu.Unlock()
+	if fresh {
+		return nil
+	}
+	tok, session, err := l.creds()
+	if err != nil {
+		return fmt.Errorf("token: %w", err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.setCreds(tok, session)
+}
+
+// ping pide un p2pconnect y no sigue: es lo que mantiene despierto al timbre.
+// device-awaken solo no basta: medido, tras cuatro minutos asi la primera
+// apertura tardo 18 s. No monta tunel, luego la sesion queda libre.
+func (l *standbyLink) ping() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.mqtt == nil {
 		if err := l.dial(); err != nil {
 			return err
 		}
 	}
-	m := l.mqtt
-	if err := m.requestAwake(); err != nil {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
 		return err
 	}
-	// El estado llega enseguida; no se espera mas para dejar paso a una
-	// apertura que este aguardando el cerrojo.
-	deadline := time.Now().Add(1500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		obj, ok := m.pollMessage(300 * time.Millisecond)
-		if !ok {
-			continue
-		}
-		switch {
-		case m.deviceOnline(obj):
-			l.setAwake(true)
-		case m.deviceAsleep(obj):
-			l.setAwake(false)
-		default:
-			continue
-		}
-		return nil
+	defer conn.Close()
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+	_, _, err = l.mqtt.p2pConnect(localIPv4s(), port, "", time.Now().Add(8*time.Second))
+	l.setAwake(err == nil)
+	if err != nil {
+		l.dropLocked()
 	}
-	return nil
+	return err
 }
 
 func (l *standbyLink) setAwake(on bool) {
@@ -133,11 +143,8 @@ func (l *standbyLink) isAwake() bool {
 	return l.awake
 }
 
-func (l *standbyLink) refreshToken() error {
-	tok, session, err := l.creds()
-	if err != nil {
-		return fmt.Errorf("token: %w", err)
-	}
+// setCreds se llama con el cerrojo tomado.
+func (l *standbyLink) setCreds(tok *DeviceToken, session string) error {
 	if len(tok.DataEncodeKey) != 32 {
 		return fmt.Errorf("data-encode-key de %d bytes, se esperaban 32", len(tok.DataEncodeKey))
 	}
@@ -147,6 +154,14 @@ func (l *standbyLink) refreshToken() error {
 	}
 	l.token, l.session, l.tokenAt = tok, session, time.Now()
 	return nil
+}
+
+func (l *standbyLink) refreshToken() error {
+	tok, session, err := l.creds()
+	if err != nil {
+		return fmt.Errorf("token: %w", err)
+	}
+	return l.setCreds(tok, session)
 }
 
 func (l *standbyLink) dial() error {

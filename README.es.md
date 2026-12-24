@@ -83,7 +83,7 @@ Todo por variables de entorno (o un fichero `EnvironmentFile` de systemd):
 | `WIBOX_VIDEO_ALL_FRAMES` | `1` reenvia los frames de video anteriores al primer keyframe (por defecto apagado). Los colores salen mal hasta que llega un keyframe, pero hay imagen y el flujo es valido |
 | `WIBOX_CONTROL_SOCK` | Socket unix donde el proceso de video atiende las peticiones de apertura (por defecto `/tmp/wibox-video.sock`) |
 | `WIBOX_LOG_FILE` | Escribe tambien el log en este fichero. Necesario dentro del add-on: go2rtc se queda con el stderr del hijo |
-| `WIBOX_STANDBY` | Segundos entre rondas del enlace en espera: login, token y broker quedan listos y `/open` solo monta el tunel. No abre sesion en el timbre, asi que no bloquea a nadie (por defecto `0`, apagado; el add-on pone `20`) |
+| `WIBOX_STANDBY` | Segundos entre rondas del enlace en espera: login, token y broker quedan listos y `/open` solo monta el tunel. No abre sesion en el timbre, asi que no bloquea a nadie (por defecto `0`, apagado; el add-on pone `60`) |
 | `WIBOX_OPEN_BUDGET` | Tiempo maximo entre la llamada y la orden de apertura. Pasado ese plazo la orden no sale, asi que la puerta no se abre minutos despues (por defecto `30`) |
 | `WIBOX_DISCOVERY_URL` | Host del cloud al que se piden los servicios P2P (por defecto `https://global.qvcloud.net`; si falla se usa el de login) |
 | `WIBOX_CLOUD_CHECK` | Segundos entre comprobaciones del login contra el cloud, publicadas en `/status` (por defecto `600`, `0` lo desactiva) |
