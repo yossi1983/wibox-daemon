@@ -103,13 +103,15 @@ func openOver(cfg config, s *remoteSession, key []byte, password string, deadlin
 	}
 	log.Printf("tunel RB-UDP conectado con %s", s.probe.peer)
 
-	rc, err = unlockOver(cfg, tun, key, deadline, 3*time.Second)
+	if err := openQuii(tun, 3*time.Second); err != nil {
+		return -1, hang, notSent(err)
+	}
+	rc, err = sendUnlock(cfg, tun, key, deadline, 8*time.Second)
 	return rc, hang, err
 }
 
-// unlockOver abre la sesion QUII sobre un tunel conectado y manda la orden. wait
-// es lo que se espera a cada respuesta previa a la orden.
-func unlockOver(cfg config, tun *rbTunnel, key []byte, deadline time.Time, wait time.Duration) (int, error) {
+// openQuii abre la sesion QUII sobre un tunel conectado.
+func openQuii(tun *rbTunnel, wait time.Duration) error {
 	// El setup lo manda el propio tunel en cuanto el timbre le asigna canal; aqui
 	// solo se espera el identificador y la respuesta.
 	var setup []byte
@@ -122,19 +124,24 @@ func unlockOver(cfg config, tun *rbTunnel, key []byte, deadline time.Time, wait 
 		return err
 	})
 	if err != nil {
-		return -1, notSent(err)
+		return err
 	}
 	if setup[0] != 0xA9 {
-		return -1, notSent(fmt.Errorf("setup con tipo 0x%02x", setup[0]))
+		return fmt.Errorf("setup con tipo 0x%02x", setup[0])
 	}
 	if setup[9] != 0 {
-		return -1, notSent(fmt.Errorf("setup rechazado status=%d", setup[9]))
+		return fmt.Errorf("setup rechazado status=%d", setup[9])
 	}
 	if setup[10] != 2 || setup[11] != 1 {
-		return -1, notSent(fmt.Errorf("setup crypto=%d sha=%d", setup[10], setup[11]))
+		return fmt.Errorf("setup crypto=%d sha=%d", setup[10], setup[11])
 	}
 	log.Printf("setup QUII ok crypto=%d sha=%d", setup[10], setup[11])
 
+	return nil
+}
+
+// sendUnlock manda la orden por una sesion QUII ya abierta.
+func sendUnlock(cfg config, tun *rbTunnel, key []byte, deadline time.Time, wait time.Duration) (int, error) {
 	if time.Now().After(deadline) {
 		return -1, notSent(fmt.Errorf("se agoto el plazo para abrir"))
 	}
@@ -161,7 +168,7 @@ func unlockOver(cfg config, tun *rbTunnel, key []byte, deadline time.Time, wait 
 
 	rc := -1
 	err = tun.whileResending(func() error {
-		resp, err := waitUnlockReply(tun.incoming(), key, 8*time.Second)
+		resp, err := waitUnlockReply(tun.incoming(), key, wait)
 		if err != nil {
 			return err
 		}

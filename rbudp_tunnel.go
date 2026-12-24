@@ -73,7 +73,6 @@ type rbTunnel struct {
 	rxFirstID            uint32
 	txUnanswered         [][]byte
 	keepUnanswered       bool
-	holdSetup            bool
 	lastRx               time.Time
 	rxStatus             map[uint32]int
 	connectID            uint32
@@ -164,10 +163,10 @@ func (t *rbTunnel) awaitConnected(timeout time.Duration) error {
 // Si se corta en seco el timbre sigue ocupado mas de un minuto y nadie mas del
 // edificio puede usarlo. No se manda ademas el disconnect de KCP: medido, tras
 // el el timbre deja de contestar p2pconnect durante minutos.
-func (t *rbTunnel) hangUp() {
+func (t *rbTunnel) hangUp() bool {
 	pkt, err := encryptPacket(t.key, 0xFE, []byte{0}, 1, 0, 0, 0, 0)
 	if err != nil || t.sendQuii(pkt) != nil {
-		return
+		return false
 	}
 	deadline := time.After(700 * time.Millisecond)
 	var buf []byte
@@ -183,11 +182,11 @@ func (t *rbTunnel) hangUp() {
 			})
 			if done {
 				log.Printf("tunel: sesion colgada, timbre libre")
-				return
+				return true
 			}
 		case <-deadline:
 			log.Printf("tunel: colgado enviado, sin confirmacion")
-			return
+			return false
 		}
 	}
 }
@@ -602,9 +601,6 @@ func (t *rbTunnel) handleConnectFrame(frame []byte) {
 		return
 	}
 	t.quiiDestID = resp.DestID
-	if t.holdSetup {
-		return
-	}
 	if t.setupProbeSent {
 		return
 	}

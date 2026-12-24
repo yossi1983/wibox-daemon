@@ -86,7 +86,7 @@ Everything through environment variables (or a systemd `EnvironmentFile`):
 | `WIBOX_CONTROL_SOCK` | Unix socket where the video process takes door-opening requests (default `/tmp/wibox-video.sock`) |
 | `WIBOX_LOG_FILE` | Also write the log to this file. Needed inside the add-on: go2rtc swallows its child stderr |
 | `WIBOX_STANDBY` | Seconds between keep-awake rounds of the standby link: login, token and broker stay ready so `/open` only builds the tunnel. It opens no session on the bell, so nobody is locked out (default `0`, off; the add-on sets `60`) |
-| `WIBOX_KEEP_ALIVE_UDP` | `1` keeps a tunnel to the bell up with no QUII session in it, so `/open` only sends the order. Falls back to a new tunnel when it does not answer. Needs `WIBOX_STANDBY` (default `0`; add-on option `keep_alive_udp`) |
+| `WIBOX_KEEP_ALIVE_UDP` | `1` keeps a tunnel to the bell up, greeted but with no video, so `/open` only sends the order. Falls back to a new tunnel when it does not answer. Needs `WIBOX_STANDBY` (default `0`; add-on option `keep_alive_udp`) |
 | `WIBOX_OPEN_BUDGET` | Longest time between the call and the unlock order. After it the order is never sent, so the door cannot open minutes later (default `30`) |
 | `WIBOX_DISCOVERY_URL` | Cloud host asked for the P2P services (default `https://global.qvcloud.net`; falls back to the login host) |
 | `WIBOX_CLOUD_CHECK` | Seconds between cloud login checks reported in `/status` (default `600`, `0` disables it) |

@@ -7,7 +7,7 @@ import (
 
 func newHeld(t *testing.T) (*standbyLink, *heldTunnel) {
 	tr, _ := newTestTunnel(t)
-	tr.holdSetup, tr.quiiDestID = true, 7
+	tr.quiiDestID = 7
 	tr.lastRx, tr.rxStatus = time.Now(), map[uint32]int{}
 	h := &heldTunnel{s: &remoteSession{conn: tr.conn}, tun: tr, since: time.Now()}
 	l := &standbyLink{cfg: config{pin: "1", keepUDP: true}}
@@ -16,13 +16,13 @@ func newHeld(t *testing.T) (*standbyLink, *heldTunnel) {
 }
 
 // Un tunel montado que no contesta no puede dejar a nadie en la calle: se
-// descarta enseguida, sin haber mandado la orden, y se sigue por el normal.
+// descarta enseguida y se sigue por el normal.
 func TestDeadHeldTunnelFallsBackQuickly(t *testing.T) {
 	l, _ := newHeld(t)
 	l.mu.Lock()
 	t0 := time.Now()
 	_, ok, err := l.openHeld(make([]byte, 32), time.Now().Add(30*time.Second), false)
-	if ok || !wasNotSent(err) {
+	if ok || err == nil {
 		t.Fatalf("ok=%v err=%v", ok, err)
 	}
 	if d := time.Since(t0); d > 2*heldTry {
@@ -55,17 +55,14 @@ func TestHeldTunnelBacksOff(t *testing.T) {
 	}
 }
 
-// Mientras esta retenido, la respuesta del connect no arranca la sesion QUII.
-func TestHeldTunnelKeepsSetupBack(t *testing.T) {
+// Lo que llega entre latidos no puede llenar el canal: bloquearia al receptor.
+func TestHeldTunnelDrainsBetweenBeats(t *testing.T) {
 	_, h := newHeld(t)
-	h.tun.quiiDestID = 0
-	f := buildKcpConnect(rbSrcIDBase, 0, 0)
-	f[0x12] = 1
-	putU32(f, 0x48, 9)
-	h.tun.mu.Lock()
-	defer h.tun.mu.Unlock()
-	h.tun.handleConnectFrame(f)
-	if h.tun.quiiDestID != 9 || h.tun.quiiSetupSent {
-		t.Fatalf("dest=%d setup=%v", h.tun.quiiDestID, h.tun.quiiSetupSent)
+	for i := 0; i < cap(h.tun.quiiIncoming); i++ {
+		h.tun.quiiIncoming <- []byte{0}
+	}
+	h.beat()
+	if n := len(h.tun.quiiIncoming); n != 0 {
+		t.Fatalf("quedan %d", n)
 	}
 }

@@ -7,8 +7,9 @@ import (
 )
 
 // Con WIBOX_KEEP_ALIVE_UDP el enlace en espera va un paso mas alla: deja montado
-// el tunel RB-UDP y su canal KCP, pero sin el setup QUII. La sesion QUII es la
-// unica que admite el timbre; el tunel solo es el camino hasta el.
+// el tunel y hecho el saludo QUII, sin play, y lo mantiene con el mismo latido
+// que la app. Sin el saludo no vale: medido, el timbre tira a los 49 s un tunel
+// vacio aunque conteste a los latidos de RB-UDP.
 
 const (
 	// heldBeat es cada cuanto se late y se mira si sigue vivo.
@@ -17,7 +18,7 @@ const (
 	heldSilence = 20 * time.Second
 	// heldTry es lo que se le da para contestar a una apertura antes de montar
 	// uno nuevo.
-	heldTry = 1200 * time.Millisecond
+	heldTry = 2 * time.Second
 	// heldShort es lo que tiene que durar para no contar como fallido.
 	heldShort      = time.Minute
 	heldBackoffMax = 10 * time.Minute
@@ -27,6 +28,9 @@ type heldTunnel struct {
 	s     *remoteSession
 	tun   *rbTunnel
 	since time.Time
+	// beatAt es el ultimo latido QUII; quii, los paquetes QUII recibidos.
+	beatAt time.Time
+	quii   int
 }
 
 func (h *heldTunnel) close() {
@@ -40,28 +44,36 @@ func (h *heldTunnel) silence() time.Duration {
 	return time.Since(h.tun.lastRx)
 }
 
-// beat late por el tunel. 0x0D00 es la peticion de latido del propio timbre.
+// beat late por el tunel: el latido QUII de la app y el del propio RB-UDP.
 func (h *heldTunnel) beat() {
+	h.drain()
+	if time.Since(h.beatAt) >= 10*time.Second {
+		h.beatAt = time.Now()
+		_ = h.tun.sendQuiiKeepalive()
+	}
 	t := h.tun
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.sendControl(ctrlFlow, t.laneWord4, t.laneWord8, t.laneLocalID, t.rxStreamNextRemoteID)
 }
 
+// drain vacia lo recibido entre latidos: con el canal lleno el receptor se
+// bloquea, y una respuesta vieja no vale para una apertura nueva.
+func (h *heldTunnel) drain() {
+	for {
+		select {
+		case <-h.tun.incoming():
+			h.quii++
+		default:
+			return
+		}
+	}
+}
+
 func (h *heldTunnel) census() string {
 	h.tun.mu.Lock()
 	defer h.tun.mu.Unlock()
-	return fmt.Sprintf("%x", h.tun.rxStatus)
-}
-
-// startSetup suelta el setup QUII que el tunel tenia retenido.
-func (h *heldTunnel) startSetup() error {
-	h.tun.mu.Lock()
-	h.tun.holdSetup = false
-	h.tun.setupProbeSent = true
-	h.tun.keepUnanswered = true
-	h.tun.mu.Unlock()
-	return h.tun.sendQuiiSetup()
+	return fmt.Sprintf("%x quii=%d", h.tun.rxStatus, h.quii)
 }
 
 func (l *standbyLink) heldFor() int {
@@ -117,7 +129,7 @@ func (l *standbyLink) hold(every time.Duration) error {
 		return fmt.Errorf("tunel montado: %w", err)
 	}
 	l.setHeld(h)
-	log.Printf("tunel montado con %s, sin sesion", h.s.probe.peer)
+	log.Printf("tunel montado con %s, sin video", h.s.probe.peer)
 	return nil
 }
 
@@ -154,7 +166,7 @@ func (l *standbyLink) dialHeld() (*heldTunnel, error) {
 	}
 	tun := newRbTunnel(s.conn, s.probe.peer, s.sessionFlag, []byte(l.token.DataEncodeKey),
 		encodeDevicePassword(l.token.AuthCode), l.cfg.channel, l.cfg.stream)
-	tun.keepUnanswered, tun.holdSetup = true, true
+	tun.keepUnanswered = true
 	tun.lastRx, tun.rxStatus = time.Now(), map[uint32]int{}
 	tun.start()
 	h := &heldTunnel{s: s, tun: tun, since: time.Now()}
@@ -162,11 +174,7 @@ func (l *standbyLink) dialHeld() (*heldTunnel, error) {
 		h.close()
 		return nil, err
 	}
-	err = tun.whileResending(func() error {
-		_, err := tun.awaitQuiiDestID(3 * time.Second)
-		return err
-	})
-	if err != nil {
+	if err := openQuii(tun, 3*time.Second); err != nil {
 		h.close()
 		return nil, err
 	}
@@ -177,48 +185,54 @@ func (l *standbyLink) dialHeld() (*heldTunnel, error) {
 }
 
 // openHeld intenta la apertura por el tunel montado. ok es false si no lo hay o
-// no contesta antes de mandar la orden; entonces el cerrojo sigue tomado y se
-// abre por un tunel nuevo.
+// no contesta; entonces el cerrojo sigue tomado y se abre por un tunel nuevo.
+// Repetir ahi la orden es inocuo: han pasado dos segundos desde la pulsacion y
+// el plazo de apertura sigue mandando.
 func (l *standbyLink) openHeld(key []byte, deadline time.Time, dry bool) (rc int, ok bool, err error) {
 	h := l.held
 	if h == nil {
 		return -1, false, nil
 	}
 	l.setHeld(nil)
-	cfg := l.cfg
-	cfg.dryOpen = dry
-	if err = h.startSetup(); err == nil {
-		rc, err = unlockOver(cfg, h.tun, key, deadline, heldTry)
-	} else {
-		err = notSent(err)
-	}
-	if err != nil && wasNotSent(err) {
-		log.Printf("tunel montado: no sirve (%v), callado %s, se monta otro", err, h.silence().Round(time.Millisecond))
-		h.close()
-		return -1, false, err
-	}
-	go func() {
-		h.tun.hangUp()
+	h.drain()
+	release := func() {
 		h.close()
 		// Un respiro para que el timbre suelte el hueco antes de montar otro.
 		l.retryAt = time.Now().Add(heldBeat)
 		l.mu.Unlock()
-	}()
-	return rc, true, err
+	}
+	if dry {
+		// Colgar es una orden de ida y vuelta como la de abrir: mide lo mismo.
+		if h.tun.hangUp() {
+			go release()
+			return 0, true, nil
+		}
+		err = fmt.Errorf("sin respuesta")
+	} else {
+		h.tun.mu.Lock()
+		h.tun.keepUnanswered = true
+		h.tun.mu.Unlock()
+		rc, err = sendUnlock(l.cfg, h.tun, key, deadline, heldTry)
+		if err == nil || rc == -10029 {
+			go func() {
+				h.tun.hangUp()
+				release()
+			}()
+			return rc, true, err
+		}
+	}
+	log.Printf("tunel montado: no sirve (%v), callado %s, se monta otro", err, h.silence().Round(time.Millisecond))
+	h.close()
+	return -1, false, err
 }
 
-// releaseHeld suelta el tunel dejando limpio el timbre: abre la sesion solo para
-// poder colgarla, que es el unico cierre que confirma.
+// releaseHeld cuelga y suelta el tunel dejando libre el timbre.
 func (l *standbyLink) releaseHeld() {
 	h := l.held
 	if h == nil {
 		return
 	}
 	l.setHeld(nil)
-	if h.startSetup() == nil {
-		if _, err := waitQuiiSetup(h.tun.incoming(), 700*time.Millisecond); err == nil {
-			h.tun.hangUp()
-		}
-	}
+	h.tun.hangUp()
 	h.close()
 }
