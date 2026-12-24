@@ -214,7 +214,6 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 	if err != nil {
 		return err
 	}
-	stopTrickle()
 	defer s.close()
 
 	t := newRbTunnel(s.conn, s.probe.peer, s.sessionFlag, key, password, cfg.channel, cfg.stream)
@@ -376,6 +375,7 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 	var videoFrames, audioFrames, keyFrames int
 	var rawBytes, rawMark int
 	firstFrame := true
+	spliced := false
 	// Ventana de espera del primer frame. El timbre duerme y a veces tarda en
 	// arrancar el stream, asi que se puede alargar por entorno.
 	videoWait := 20 * time.Second
@@ -464,6 +464,15 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 					}
 				}
 			})
+			// El relleno sigue hasta que hay media de verdad: un corte de varios
+			// segundos al montar el tunel tambien hace desistir al espectador.
+			if len(frames) > 0 && !spliced {
+				spliced = true
+				stopTrickle()
+				if ts != nil {
+					ts.Splice()
+				}
+			}
 			for _, f := range frames {
 				if perr := writeParams(f.TimestampMS); perr != nil {
 					return fmt.Errorf("escribiendo SPS/PPS: %w", perr)

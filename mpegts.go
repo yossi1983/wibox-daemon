@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"time"
 )
 
 // Muxer MPEG-TS minimo: una pista de video H.264 (Annex-B) y otra de audio
@@ -29,6 +30,8 @@ type tsMuxer struct {
 	lastPTS  map[uint16]uint32
 	basePTS  map[uint16]int64
 	written  bool
+	lastAt   time.Time
+	splice   bool
 	patPMT   []byte
 	videoPID uint16
 	audioPID uint16
@@ -233,6 +236,11 @@ func (m *tsMuxer) writeHeaderIfNeeded() error {
 	return err
 }
 
+// Splice avisa de que acaba el relleno y empieza la media del timbre. El relleno
+// cuenta desde cero y el timbre con su reloj; sin empalmarlos la marca de tiempo
+// salta y Home Assistant corta con "Timestamp discontinuity detected".
+func (m *tsMuxer) Splice() { m.splice = true }
+
 // ptsFor mantiene el PTS monotono por PID: un retroceso de la marca de tiempo
 // del demuxer hace que los reproductores descarten el frame.
 func (m *tsMuxer) ptsFor(pid uint16, ptsMS int64) uint32 {
@@ -244,6 +252,26 @@ func (m *tsMuxer) ptsFor(pid uint16, ptsMS int64) uint32 {
 	// marcas que no significan nada: los demuxers toleran el video mal
 	// marcado, pero el audio se cae. Cada pista se referencia a su primer
 	// frame para que empiece en cero y crezca.
+	if m.splice {
+		m.splice = false
+		// Las dos pistas comparten el reloj del timbre, asi que comparten
+		// tambien la base: si no, imagen y sonido quedan desfasados.
+		var last uint32
+		for _, p := range m.lastPTS {
+			if p > last {
+				last = p
+			}
+		}
+		gap := time.Since(m.lastAt).Milliseconds()
+		if gap < 1 {
+			gap = 1
+		} else if gap > 5000 {
+			gap = 5000
+		}
+		base := ptsMS - int64(last/90) - gap
+		m.basePTS[m.videoPID], m.basePTS[m.audioPID] = base, base
+	}
+	m.lastAt = time.Now()
 	if base, ok := m.basePTS[pid]; !ok {
 		m.basePTS[pid] = ptsMS
 		ptsMS = 0

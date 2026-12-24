@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"testing"
 )
@@ -249,5 +250,26 @@ func TestTSMuxerNormalisesEpochTimestamps(t *testing.T) {
 	}
 	if got := m.lastPTS[tsPIDAudio]; got != 0 {
 		t.Fatalf("primer PTS de audio %d, se esperaba 0", got)
+	}
+}
+
+// Al pasar del relleno a la media real las marcas siguen sin saltos, y las dos
+// pistas conservan el desfase que traen del timbre.
+func TestMuxerSplicesFillerIntoRealMedia(t *testing.T) {
+	m := newTSMuxer(io.Discard)
+	for ms := int64(0); ms <= 4400; ms += 20 {
+		m.ptsFor(m.audioPID, ms)
+	}
+	m.ptsFor(m.videoPID, 0)
+	last := m.lastPTS[m.audioPID]
+	m.Splice()
+	const epoch = int64(1793924378123)
+	a := m.ptsFor(m.audioPID, epoch)
+	v := m.ptsFor(m.videoPID, epoch+40)
+	if a <= last || a-last > 90*200 {
+		t.Fatalf("salto de %d ms en el audio", (int64(a)-int64(last))/90)
+	}
+	if v-a != 40*90 {
+		t.Fatalf("desfase entre pistas de %d ms, eran 40", (int64(v)-int64(a))/90)
 	}
 }

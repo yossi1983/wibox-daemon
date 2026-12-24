@@ -57,10 +57,18 @@ func newStandbyLink(d *daemon) *standbyLink {
 
 func (l *standbyLink) run(every time.Duration, stop <-chan struct{}) {
 	for {
-		if err := l.renew(); err != nil {
+		wait := every
+		err := l.renew()
+		if err == nil {
+			err = l.ping()
+		}
+		if err != nil {
 			log.Printf("espera: %v", err)
-		} else if err := l.ping(); err != nil {
-			log.Printf("espera: %v", err)
+			// Enlace caido o timbre dormido: cuanto antes se arregle, menos
+			// probable es que lo pague una apertura.
+			if wait > 5*time.Second {
+				wait = 5 * time.Second
+			}
 		}
 		select {
 		case <-stop:
@@ -68,7 +76,7 @@ func (l *standbyLink) run(every time.Duration, stop <-chan struct{}) {
 			l.dropLocked()
 			l.mu.Unlock()
 			return
-		case <-time.After(every):
+		case <-time.After(wait):
 		}
 	}
 }
