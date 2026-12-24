@@ -220,3 +220,57 @@ func TestTunnelReordersDatagrams(t *testing.T) {
 		expectPayload(t, tr, p)
 	}
 }
+
+// Lo que el rele adelanta al arrancar no puede hacer pasar por repetido lo que
+// iba antes: suele ser la respuesta del connect.
+func TestTunnelAcceptsDataBeforeFirstArrival(t *testing.T) {
+	tr, _ := newTestTunnel(t)
+	tr.quiiPlaySent = true
+	gram := func(id uint32, p []byte) []byte {
+		f := buildRbData(p, rbSrcIDBase, 0x04000006, 7)
+		raw := make([]byte, 0x1C+len(f))
+		putU32(raw, 0x00, rbMarker)
+		putU32(raw, 0x0C, id)
+		putU32(raw, 0x14, 0x00001900)
+		copy(raw[0x1C:], f)
+		return raw
+	}
+	a, b, c := []byte("primero"), []byte("segundo"), []byte("tercero")
+	n := uint32(0x38 + 7)
+	feedDatagram(tr, gram(1000+n, b))
+	feedDatagram(tr, gram(1000, a))
+	feedDatagram(tr, gram(1000, a))
+	feedDatagram(tr, gram(1000+2*n, c))
+	expectPayload(t, tr, b)
+	expectPayload(t, tr, a)
+	expectPayload(t, tr, c)
+}
+
+// Un datagrama sin respuesta se repite byte a byte, y deja de repetirse al
+// terminar la fase.
+func TestTunnelResendsUnanswered(t *testing.T) {
+	tr, bell := newTestTunnel(t)
+	tr.keepUnanswered = true
+	tr.mu.Lock()
+	tr.sendWrappedConnect()
+	tr.mu.Unlock()
+	buf := make([]byte, 2048)
+	read := func(d time.Duration) []byte {
+		bell.SetReadDeadline(time.Now().Add(d))
+		n, _, err := bell.ReadFromUDP(buf)
+		if err != nil {
+			return nil
+		}
+		return append([]byte(nil), buf[:n]...)
+	}
+	first := read(time.Second)
+	_ = tr.whileResending(func() error {
+		if again := read(2 * time.Second); !bytes.Equal(first, again) || first == nil {
+			t.Errorf("la repeticion no es identica")
+		}
+		return nil
+	})
+	if extra := read(3 * resendEvery); extra != nil {
+		t.Fatalf("sigue repitiendo tras la respuesta")
+	}
+}

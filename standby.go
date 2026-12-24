@@ -28,6 +28,7 @@ type standbyLink struct {
 	token   *DeviceToken
 	session string
 	tokenAt time.Time
+	fails   int
 
 	stateMu sync.Mutex
 	awake   bool
@@ -197,10 +198,15 @@ func (l *standbyLink) open(deadline time.Time, dry bool) (int, string, error) {
 	// evita que otra apertura choque con esta sesion.
 	go func() {
 		hang()
-		if err != nil {
-			// Token o enlace pueden ser los culpables: se renuevan.
+		// Un tropiezo suelto es del rele y el reintento va mas rapido con el
+		// enlace montado; si se repite, token o enlace son sospechosos.
+		if err == nil {
+			l.fails = 0
+		} else if l.fails++; l.fails >= 2 {
+			l.fails = 0
 			l.dropLocked()
 			l.tokenAt = time.Time{}
+			l.token = nil
 		}
 		l.mu.Unlock()
 	}()

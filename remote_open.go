@@ -90,6 +90,7 @@ func openOver(cfg config, s *remoteSession, key []byte, password string, deadlin
 		return -1, s.close, notSent(fmt.Errorf("sin peer para el tunel"))
 	}
 	tun := newRbTunnel(s.conn, s.probe.peer, s.sessionFlag, key, password, cfg.channel, cfg.stream)
+	tun.keepUnanswered = true
 	tun.start()
 	hang = func() {
 		tun.hangUp()
@@ -97,17 +98,22 @@ func openOver(cfg config, s *remoteSession, key []byte, password string, deadlin
 		s.close()
 	}
 
-	if err := tun.awaitConnected(8 * time.Second); err != nil {
+	if err := tun.awaitConnected(4 * time.Second); err != nil {
 		return -1, hang, notSent(err)
 	}
 	log.Printf("tunel RB-UDP conectado con %s", s.probe.peer)
 
 	// El setup lo manda el propio tunel en cuanto el timbre le asigna canal; aqui
 	// solo se espera el identificador y la respuesta.
-	if _, err := tun.awaitQuiiDestID(8 * time.Second); err != nil {
-		return -1, hang, notSent(err)
-	}
-	setup, err := waitQuiiSetup(tun.incoming(), 8*time.Second)
+	var setup []byte
+	err = tun.whileResending(func() error {
+		if _, err := tun.awaitQuiiDestID(3 * time.Second); err != nil {
+			return err
+		}
+		var err error
+		setup, err = waitQuiiSetup(tun.incoming(), 3*time.Second)
+		return err
+	})
 	if err != nil {
 		return -1, hang, notSent(err)
 	}
@@ -146,27 +152,39 @@ func openOver(cfg config, s *remoteSession, key []byte, password string, deadlin
 		return -1, hang, notSent(err)
 	}
 
-	timeout := time.After(10 * time.Second)
-	var buf []byte
+	rc = -1
+	err = tun.whileResending(func() error {
+		resp, err := waitUnlockReply(tun.incoming(), key, 8*time.Second)
+		if err != nil {
+			return err
+		}
+		rc, err = unlockResult(resp)
+		return err
+	})
+	return rc, hang, err
+}
+
+// waitUnlockReply espera la respuesta a la orden 4 entre lo demas que llegue.
+func waitUnlockReply(in <-chan []byte, key []byte, timeout time.Duration) ([]byte, error) {
+	deadline := time.After(timeout)
+	var buf, resp []byte
 	for {
 		select {
-		case chunk, ok := <-tun.incoming():
+		case chunk, ok := <-in:
 			if !ok {
-				return -1, hang, fmt.Errorf("el tunel se cerro esperando la respuesta de apertura")
+				return nil, fmt.Errorf("el tunel se cerro esperando la respuesta de apertura")
 			}
 			buf = append(buf, chunk...)
-			var resp []byte
 			_, buf = consumeQuiiPacketsWith(key, buf, func(p *packet) {
 				if p.Type == 0xFE && (p.B13 == 4 || p.B14 == 4) {
 					resp = p.Command
 				}
 			})
 			if resp != nil {
-				rc, err := unlockResult(resp)
-				return rc, hang, err
+				return resp, nil
 			}
-		case <-timeout:
-			return -1, hang, fmt.Errorf("timeout esperando la respuesta de apertura")
+		case <-deadline:
+			return nil, fmt.Errorf("timeout esperando la respuesta de apertura")
 		}
 	}
 }

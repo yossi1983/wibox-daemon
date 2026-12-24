@@ -218,6 +218,7 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 	defer s.close()
 
 	t := newRbTunnel(s.conn, s.probe.peer, s.sessionFlag, key, password, cfg.channel, cfg.stream)
+	t.keepUnanswered = true
 	t.start()
 	defer t.close()
 	defer t.hangUp()
@@ -255,18 +256,25 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 			for len(transparent) > 0 {
 				<-transparent
 			}
-			if serr := t.sendQuii(pkt); serr != nil {
+			if serr := t.sendQuiiKept(pkt); serr != nil {
 				return -1, serr
 			}
-			select {
-			case resp := <-transparent:
-				return unlockResult(resp)
-			case <-time.After(4 * time.Second):
-				// Esta sesion no contesta: se suelta para que la via directa
-				// encuentre el timbre libre.
-				abortOnce.Do(func() { close(abort) })
-				return -1, fmt.Errorf("timeout esperando la respuesta de apertura")
+			var resp []byte
+			werr := t.whileResending(func() error {
+				select {
+				case resp = <-transparent:
+					return nil
+				case <-time.After(4 * time.Second):
+					// Esta sesion no contesta: se suelta para que la via directa
+					// encuentre el timbre libre.
+					abortOnce.Do(func() { close(abort) })
+					return fmt.Errorf("timeout esperando la respuesta de apertura")
+				}
+			})
+			if werr != nil {
+				return -1, werr
 			}
+			return unlockResult(resp)
 		}
 		stats := func() (int, int, int) {
 			return int(vfCount.Load()), int(kfCount.Load()), int(pendingCount.Load())
@@ -284,16 +292,24 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 		return err
 	}
 	log.Printf("video: tunel RB-UDP conectado con %s", s.probe.peer)
-	if _, err := t.awaitQuiiDestID(12 * time.Second); err != nil {
-		return err
-	}
 	// La respuesta del setup QUII (32 bytes EN CLARO) llega por el tunel. Hay
 	// que consumirla antes del play o el buffer queda desalineado y el
 	// descifrado de la cabecera siguiente da basura.
-	setup, err := waitQuiiSetup(t.incoming(), 10*time.Second)
+	var setup []byte
+	err = t.whileResending(func() error {
+		if _, err := t.awaitQuiiDestID(4 * time.Second); err != nil {
+			return err
+		}
+		var err error
+		setup, err = waitQuiiSetup(t.incoming(), 4*time.Second)
+		return err
+	})
 	if err != nil {
 		return err
 	}
+	t.mu.Lock()
+	t.keepUnanswered = false
+	t.mu.Unlock()
 	if setup[0] != 0xA9 {
 		return fmt.Errorf("setup QUII inesperado: 0x%02x", setup[0])
 	}

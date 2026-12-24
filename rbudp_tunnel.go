@@ -70,6 +70,9 @@ type rbTunnel struct {
 	rxKcpBuffer          []byte
 	rxPending            map[uint32][]byte
 	rxGapSince           time.Time
+	rxFirstID            uint32
+	txUnanswered         [][]byte
+	keepUnanswered       bool
 	connectID            uint32
 	peerLogicID          uint32
 	flowSent             bool
@@ -176,10 +179,12 @@ func (t *rbTunnel) hangUp() {
 			})
 			if done {
 				log.Printf("tunel: sesion colgada, timbre libre")
+				t.disconnect()
 				return
 			}
 		case <-deadline:
 			log.Printf("tunel: colgado enviado, sin confirmacion")
+			t.disconnect()
 			return
 		}
 	}
@@ -208,6 +213,54 @@ func (t *rbTunnel) awaitQuiiDestID(timeout time.Duration) (uint32, error) {
 	return 0, fmt.Errorf("el timbre no asigno destino KCP en %s", timeout)
 }
 
+// disconnect cierra el canal KCP, que es lo ultimo que queda abierto.
+func (t *rbTunnel) disconnect() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.quiiDestID != 0 {
+		t.sendWrapped(buildKcpDisconnect(rbSrcIDBase, t.quiiDestID), rbDataTag, rbWrappedStatus)
+	}
+}
+
+// resendEvery es la espera antes de repetir lo que no ha tenido respuesta.
+const resendEvery = 350 * time.Millisecond
+
+// whileResending ejecuta wait repitiendo mientras tanto los paquetes de esta
+// fase. Van identicos, con su misma secuencia: el timbre descarta el repetido si
+// el primero llego. Es UDP por un rele, y sin esto un datagrama perdido cuesta
+// la apertura entera.
+func (t *rbTunnel) whileResending(wait func() error) error {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tick := time.NewTicker(resendEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.stop:
+				return
+			case <-tick.C:
+				t.mu.Lock()
+				for _, p := range t.txUnanswered {
+					t.sendUDP(p)
+				}
+				t.mu.Unlock()
+			}
+		}
+	}()
+	err := wait()
+	close(done)
+	wg.Wait()
+	t.mu.Lock()
+	t.txUnanswered = nil
+	t.mu.Unlock()
+	return err
+}
+
 // --- envio (siempre con el mutex tomado) ---
 
 func (t *rbTunnel) sendUDP(packet []byte) {
@@ -219,7 +272,11 @@ func (t *rbTunnel) sendControl(status, word4, word8, localID, remoteID uint32) {
 }
 
 func (t *rbTunnel) sendWrapped(inner, tag8 []byte, statusWord uint32) {
-	t.sendUDP(buildRbWrapped(inner, t.laneWord4, t.laneWord8, t.laneLocalID, t.laneRemoteID, statusWord, tag8))
+	pkt := buildRbWrapped(inner, t.laneWord4, t.laneWord8, t.laneLocalID, t.laneRemoteID, statusWord, tag8)
+	t.sendUDP(pkt)
+	if t.keepUnanswered {
+		t.txUnanswered = append(t.txUnanswered, pkt)
+	}
 	// El stack nativo avanza su id local con la longitud del interior.
 	t.laneLocalID += uint32(len(inner))
 }
@@ -399,6 +456,7 @@ func (t *rbTunnel) receiveOrdered(id uint32, data []byte, now time.Time) {
 	if !t.rxStreamKnown {
 		t.rxStreamKnown = true
 		t.rxStreamNextRemoteID = id
+		t.rxFirstID = id
 	}
 	diff := int32(id - t.rxStreamNextRemoteID)
 	switch {
@@ -406,7 +464,15 @@ func (t *rbTunnel) receiveOrdered(id uint32, data []byte, now time.Time) {
 		// Un salto asi no es desorden: el timbre ha empezado otro flujo.
 		t.rxKcpBuffer, t.rxPending = nil, nil
 		t.rxStreamNextRemoteID = id
+		t.rxFirstID = id
 	case diff < 0:
+		// El origen lo fijo el primero en llegar, pero el rele tambien
+		// desordena el arranque: algo anterior a ese origen no es un repetido,
+		// y suele ser la respuesta del connect.
+		if int32(id-t.rxFirstID) < 0 {
+			t.rxFirstID = id
+			t.dispatchKcpFrames(data)
+		}
 		return
 	case diff > 0:
 		if t.rxPending == nil {
@@ -463,27 +529,32 @@ func (t *rbTunnel) skipLostGap(now time.Time) {
 	t.drainPending(now)
 }
 
-func (t *rbTunnel) parseKcpBuffer() {
+// dispatchKcpFrames entrega los frames completos de buf y devuelve cuantos bytes
+// ha consumido.
+func (t *rbTunnel) dispatchKcpFrames(buf []byte) int {
 	offset := 0
-	frames := 0
-	for offset+0x18 <= len(t.rxKcpBuffer) {
-		if readU32(t.rxKcpBuffer, offset) != 0xFFFFFFFF {
+	for offset+0x18 <= len(buf) {
+		if readU32(buf, offset) != 0xFFFFFFFF {
 			break
 		}
-		packetLen := int(readU32(t.rxKcpBuffer, offset+4))
+		packetLen := int(readU32(buf, offset+4))
 		if packetLen < 0x18 || packetLen > 20*1024*1024 {
 			break
 		}
-		if packetLen > len(t.rxKcpBuffer)-offset {
+		if packetLen > len(buf)-offset {
 			break
 		}
 		frame := make([]byte, packetLen)
-		copy(frame, t.rxKcpBuffer[offset:offset+packetLen])
+		copy(frame, buf[offset:offset+packetLen])
 		t.dispatchKcpFrame(frame)
 		offset += packetLen
-		frames++
 	}
-	t.rxKcpBuffer = t.rxKcpBuffer[offset:]
+	return offset
+}
+
+func (t *rbTunnel) parseKcpBuffer() {
+	used := t.dispatchKcpFrames(t.rxKcpBuffer)
+	t.rxKcpBuffer = t.rxKcpBuffer[used:]
 	// Nunca se emite el buffer crudo como si fuera un paquete QUII: esos
 	// bytes entran en el flujo del demuxer, lo desalinean y a partir de ahi
 	// se pierde casi toda la media (medido: 102 frames offline contra 5 en
@@ -492,7 +563,7 @@ func (t *rbTunnel) parseKcpBuffer() {
 	// Si la cabeza del buffer no es un marco valido y ya se acumulo de mas,
 	// se avanza un byte para resincronizar en vez de arrastrarlo para
 	// siempre.
-	if frames == 0 {
+	if used == 0 {
 		if len(t.rxKcpBuffer) >= kcpResyncLimit {
 			t.rxKcpBuffer = t.rxKcpBuffer[1:]
 		}
@@ -862,6 +933,20 @@ func (t *rbTunnel) sendQuii(packet []byte) error {
 		return fmt.Errorf("sin destino KCP todavia")
 	}
 	t.sendWrappedData(packet, t.quiiNextSeq, rbDataTag)
+	t.quiiNextSeq++
+	return nil
+}
+
+// sendQuiiKept manda un paquete y lo deja anotado para whileResending.
+func (t *rbTunnel) sendQuiiKept(packet []byte) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.quiiDestID == 0 {
+		return fmt.Errorf("sin destino KCP todavia")
+	}
+	t.keepUnanswered = true
+	t.sendWrappedData(packet, t.quiiNextSeq, rbDataTag)
+	t.keepUnanswered = false
 	t.quiiNextSeq++
 	return nil
 }
