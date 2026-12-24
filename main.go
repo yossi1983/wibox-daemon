@@ -41,6 +41,8 @@ type config struct {
 	channel  int
 	stream   int
 	baseURL  string
+	// discoveryURL es el host de query-hlrv2; vacio usa baseURL.
+	discoveryURL string
 	// remote activa la cadena remota propia cuando no hay via local.
 	remote bool
 	// remoteOnly salta la via local aunque este configurada.
@@ -131,6 +133,7 @@ func loadConfig() config {
 		channel:        channel,
 		stream:         stream,
 		baseURL:        env("WIBOX_BASE_URL", "https://r1-8.qvcloud.net"),
+		discoveryURL:   env("WIBOX_DISCOVERY_URL", "https://global.qvcloud.net"),
 		remote:         env("WIBOX_REMOTE", "1") != "0",
 		remoteOnly:     env("WIBOX_REMOTE_ONLY", "0") == "1",
 		remoteAttempts: attempts,
@@ -350,6 +353,9 @@ func (d *daemon) relogin() error {
 	}
 	d.mu.Lock()
 	d.auth.session = ""
+	// La cookie tambien: con el jsessionid muerto el gateway responde 404 a
+	// todo y el login nunca se recupera.
+	d.auth.jsession = ""
 	d.mu.Unlock()
 	return d.login()
 }

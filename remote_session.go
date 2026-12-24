@@ -25,8 +25,18 @@ func cachedUstServices(cfg config) (*ustServices, error) {
 	if servicesVal != nil && time.Since(servicesAt) < servicesTTL {
 		return servicesVal, nil
 	}
-	log.Printf("discovery en %s", cfg.baseURL)
-	s, err := queryUstServices(cfg.baseURL, cfg.clientID, ustOEM, ustApp, 15*time.Second)
+	// El host de login puede responder 502 a query-hlrv2, asi que se pregunta
+	// antes al de discovery y el de login queda de reserva.
+	base := cfg.discoveryURL
+	if base == "" {
+		base = cfg.baseURL
+	}
+	log.Printf("discovery en %s", base)
+	s, err := queryUstServices(base, cfg.clientID, ustOEM, ustApp, 15*time.Second)
+	if err != nil && base != cfg.baseURL {
+		log.Printf("discovery en %s: %v, se prueba %s", base, err, cfg.baseURL)
+		s, err = queryUstServices(cfg.baseURL, cfg.clientID, ustOEM, ustApp, 15*time.Second)
+	}
 	if err != nil {
 		return nil, err
 	}

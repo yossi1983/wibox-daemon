@@ -85,6 +85,7 @@ Everything through environment variables (or a systemd `EnvironmentFile`):
 | `WIBOX_VIDEO_ALL_FRAMES` | `1` forwards video frames before the first keyframe (default off). Colours are wrong until a keyframe arrives, but there is a picture and the stream is well formed |
 | `WIBOX_CONTROL_SOCK` | Unix socket where the video process takes door-opening requests (default `/tmp/wibox-video.sock`) |
 | `WIBOX_LOG_FILE` | Also write the log to this file. Needed inside the add-on: go2rtc swallows its child stderr |
+| `WIBOX_DISCOVERY_URL` | Cloud host asked for the P2P services (default `https://global.qvcloud.net`; falls back to the login host) |
 | `WIBOX_CLOUD_CHECK` | Seconds between cloud login checks reported in `/status` (default `600`, `0` disables it) |
 | `WIBOX_VIDEO_MAX` | Hard cap on one video session, in seconds (default `900`, `0` disables it) |
 | `WIBOX_VIDEO_LOCK` | Lock file that keeps a second video process off the doorbell (default `/tmp/wibox-video.lock`) |
@@ -306,7 +307,11 @@ when someone watches the camera and is killed afterwards.
 
 ```
 rtsp://<haos-ip>:8556/wibox
+rtsp://<haos-ip>:8556/wibox_sound
 ```
+
+`wibox_sound` is the same picture with the audio converted from G.711A to AAC,
+for players that cannot decode G.711A.
 
 Add it in Home Assistant as a generic camera (RTSP) or through the go2rtc
 integration. `starttimeout` comes from the `video_start_timeout` option (300 s

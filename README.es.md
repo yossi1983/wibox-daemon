@@ -83,6 +83,7 @@ Todo por variables de entorno (o un fichero `EnvironmentFile` de systemd):
 | `WIBOX_VIDEO_ALL_FRAMES` | `1` reenvia los frames de video anteriores al primer keyframe (por defecto apagado). Los colores salen mal hasta que llega un keyframe, pero hay imagen y el flujo es valido |
 | `WIBOX_CONTROL_SOCK` | Socket unix donde el proceso de video atiende las peticiones de apertura (por defecto `/tmp/wibox-video.sock`) |
 | `WIBOX_LOG_FILE` | Escribe tambien el log en este fichero. Necesario dentro del add-on: go2rtc se queda con el stderr del hijo |
+| `WIBOX_DISCOVERY_URL` | Host del cloud al que se piden los servicios P2P (por defecto `https://global.qvcloud.net`; si falla se usa el de login) |
 | `WIBOX_CLOUD_CHECK` | Segundos entre comprobaciones del login contra el cloud, publicadas en `/status` (por defecto `600`, `0` lo desactiva) |
 | `WIBOX_VIDEO_MAX` | Tope duro de una sesion de video, en segundos (por defecto `900`, `0` lo desactiva) |
 | `WIBOX_VIDEO_LOCK` | Cerrojo que impide un segundo proceso de video sobre el timbre (por defecto `/tmp/wibox-video.lock`) |
@@ -304,7 +305,11 @@ mira la camara y se corta al terminar.
 
 ```
 rtsp://<ip-del-haos>:8556/wibox
+rtsp://<ip-del-haos>:8556/wibox_sound
 ```
+
+`wibox_sound` es la misma imagen con el audio convertido de G.711A a AAC, para
+los reproductores que no saben decodificar G.711A.
 
 Se anade en Home Assistant como camara generica (RTSP) o con la integracion de
 go2rtc. `starttimeout` sale de la opcion `video_start_timeout` (300 s por
