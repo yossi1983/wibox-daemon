@@ -182,11 +182,16 @@ func (l *standbyLink) open(deadline time.Time, dry bool) (int, string, error) {
 	}
 	key := []byte(l.token.DataEncodeKey)
 	expired := l.token.Expired
-	s, err := establishWith(l.cfg, l.mqtt, false, deadline)
+	// Si en este plazo no contesta nadie, el sospechoso es el enlace: mejor
+	// montarlo de nuevo que gastar en el todo el presupuesto.
+	linkDeadline := time.Now().Add(8 * time.Second)
+	if linkDeadline.After(deadline) {
+		linkDeadline = deadline
+	}
+	s, err := establishWith(l.cfg, l.mqtt, false, linkDeadline)
 	if err != nil {
 		// Puede ser el enlace: el siguiente intento lo monta de cero.
 		l.dropLocked()
-		l.tokenAt = time.Time{}
 		l.mu.Unlock()
 		return -1, "", notSent(err)
 	}

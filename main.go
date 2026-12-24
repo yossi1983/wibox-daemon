@@ -676,8 +676,13 @@ func (d *daemon) routes() http.Handler {
 				return
 			}
 			t0 := time.Now()
+			tries := 1
 			_, _, err := d.standby.open(t0.Add(30*time.Second), true)
-			out := map[string]any{"ok": err == nil, "dry": true, "ms": time.Since(t0).Milliseconds()}
+			for ; err != nil && time.Since(t0) < 28*time.Second; tries++ {
+				log.Printf("open (dry): %v, se reintenta", err)
+				_, _, err = d.standby.open(t0.Add(30*time.Second), true)
+			}
+			out := map[string]any{"ok": err == nil, "dry": true, "tries": tries, "ms": time.Since(t0).Milliseconds()}
 			if err != nil {
 				out["error"] = err.Error()
 			}

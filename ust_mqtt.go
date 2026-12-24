@@ -530,9 +530,9 @@ func (m *ustMqtt) waitDeviceAwake(timeout time.Duration) bool {
 	return false
 }
 
-// waitP2PConnectResponse devuelve los candidatos. Si no llegan, el segundo valor
-// dice si el servidor daba el timbre por dormido.
-func (m *ustMqtt) waitP2PConnectResponse(sessionFlag string, timeout time.Duration) (*p2pConnectInfo, bool) {
+// waitP2PConnectResponse devuelve los candidatos y el flag al que responden. Si no
+// llegan, el ultimo valor dice si el servidor daba el timbre por dormido.
+func (m *ustMqtt) waitP2PConnectResponse(flags []string, timeout time.Duration) (*p2pConnectInfo, string, bool) {
 	asleep := false
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -552,10 +552,16 @@ func (m *ustMqtt) waitP2PConnectResponse(sessionFlag string, timeout time.Durati
 		}
 		rxFlag := jsonString(content["session-flag"])
 		// El server devuelve el flag truncado a 63 caracteres: se compara por prefijo.
-		if rxFlag == "" || !(strings.HasPrefix(sessionFlag, rxFlag) || strings.HasPrefix(rxFlag, sessionFlag)) {
+		sessionFlag := ""
+		for _, f := range flags {
+			if rxFlag != "" && (strings.HasPrefix(f, rxFlag) || strings.HasPrefix(rxFlag, f)) {
+				sessionFlag = f
+			}
+		}
+		if sessionFlag == "" {
 			if debugOn() {
-				log.Printf("p2p skip: rxFlag=%q esperado=%q pub-ip=%q utd=%q",
-					rxFlag, sessionFlag, jsonString(content["pub-ip"]), jsonString(content["utd-pub-ip"]))
+				log.Printf("p2p skip: rxFlag=%q pub-ip=%q utd=%q",
+					rxFlag, jsonString(content["pub-ip"]), jsonString(content["utd-pub-ip"]))
 			}
 			continue
 		}
@@ -566,9 +572,9 @@ func (m *ustMqtt) waitP2PConnectResponse(sessionFlag string, timeout time.Durati
 			}
 			continue
 		}
-		return info, false
+		return info, sessionFlag, false
 	}
-	return nil, asleep
+	return nil, "", asleep
 }
 
 // buildSessionFlag arma el flag de 64 caracteres: letras al azar, el device id sin
@@ -654,9 +660,11 @@ func p2pWait(attempt int) time.Duration {
 // timbre por dormido en el mismo minuto en que otro cliente obtenia candidatos.
 // Por eso se manda p2pconnect siempre y en cada vuelta se vuelve a despertar.
 func (m *ustMqtt) p2pConnect(localIPs []string, localUDPPort int, publicIP string, deadline time.Time) (*p2pConnectInfo, string, error) {
-	sessionFlag := m.buildSessionFlag()
-	requestSessionID := int64(rand.Uint32())
-
+	// Cada intento lleva su propio flag: el servidor deja sin contestar alguna
+	// peticion suelta y repetirla igual no sirve, sigue muda medio minuto. Una
+	// nueva entra a la primera. Vale la respuesta a cualquiera de ellas.
+	var flags []string
+	var sessionFlag string
 	var info *p2pConnectInfo
 	for attempt := 1; attempt <= m.cfg.Attempts; attempt++ {
 		left := time.Until(deadline)
@@ -666,10 +674,11 @@ func (m *ustMqtt) p2pConnect(localIPs []string, localUDPPort int, publicIP strin
 		if err := m.requestAwake(); err != nil {
 			return nil, "", err
 		}
+		flags = append(flags, m.buildSessionFlag())
 		content := ustP2PConnect{
 			DevID:         m.cfg.DeviceID,
-			SessionFlag:   sessionFlag,
-			RequSessionID: requestSessionID,
+			SessionFlag:   flags[len(flags)-1],
+			RequSessionID: int64(rand.Uint32()),
 			ForceTrans:    m.cfg.ForceTrans,
 			KCPParam:      ustKCPParam{Mode: "normal"},
 			DevTrans:      ustDevTrans{MonChn: -1},
@@ -683,9 +692,9 @@ func (m *ustMqtt) p2pConnect(localIPs []string, localUDPPort int, publicIP strin
 		if wait > left {
 			wait = left
 		}
-		r, asleep := m.waitP2PConnectResponse(sessionFlag, wait)
+		r, flag, asleep := m.waitP2PConnectResponse(flags, wait)
 		if r != nil {
-			info = r
+			info, sessionFlag = r, flag
 			break
 		}
 		if asleep && (attempt == 1 || attempt%20 == 0 || debugOn()) {
@@ -693,7 +702,7 @@ func (m *ustMqtt) p2pConnect(localIPs []string, localUDPPort int, publicIP strin
 		}
 	}
 	if info == nil {
-		return nil, "", fmt.Errorf("timeout esperando p2pconnect response (session-flag=%s)", sessionFlag)
+		return nil, "", fmt.Errorf("timeout esperando p2pconnect response tras %d peticiones", len(flags))
 	}
 
 	if err := m.publishNetinfo(localIPs, localUDPPort, publicIP, localUDPPort); err != nil {

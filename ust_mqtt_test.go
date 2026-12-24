@@ -5,6 +5,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIterTargetsPicksOneOfEachKind(t *testing.T) {
@@ -314,5 +315,18 @@ func TestBuildSessionFlagHasSixtyFourChars(t *testing.T) {
 	}
 	if !net.ParseIP("192.168.1.10").IsPrivate() {
 		t.Fatal("sanity de net.ParseIP")
+	}
+}
+
+// Vale la respuesta a cualquier peticion en curso, aunque el servidor recorte el
+// flag, y se devuelve el flag completo que le corresponde.
+func TestP2PResponseMatchesAnyPendingFlag(t *testing.T) {
+	m := newUstMqtt(ustMqttConfig{DeviceID: "dev"})
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	m.inbox <- ustIncoming{Payload: `{"content":{"session-flag":"zzz","utd-pub-ip":"1.2.3.4","utd-pub-udpport":9}}`}
+	m.inbox <- ustIncoming{Payload: `{"content":{"session-flag":"` + a[:63] + `","utd-pub-ip":"1.2.3.4","utd-pub-udpport":9}}`}
+	info, flag, _ := m.waitP2PConnectResponse([]string{a, b}, time.Second)
+	if info == nil || flag != a {
+		t.Fatalf("info=%v flag=%q", info, flag)
 	}
 }
