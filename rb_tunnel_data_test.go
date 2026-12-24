@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"math/rand"
 	"net"
 	"testing"
 	"time"
@@ -130,6 +132,14 @@ func TestTunnelResyncsOnGap(t *testing.T) {
 	// y aceptar el que llega.
 	second := []byte{0x00, 0x00, 0x01, 0xE0, 0x02}
 	feedDatagram(tr, makeDatagram(900, second))
+	select {
+	case got := <-tr.incoming():
+		t.Fatalf("no deberia emitir antes de esperar al que falta: % x", got)
+	case <-time.After(20 * time.Millisecond):
+	}
+	tr.mu.Lock()
+	tr.skipLostGap(time.Now().Add(rxGapWait))
+	tr.mu.Unlock()
 	expectPayload(t, tr, second)
 
 	tr.mu.Lock()
@@ -169,5 +179,44 @@ func TestTunnelIgnoresProbeFrames(t *testing.T) {
 	case got := <-tr.incoming():
 		t.Fatalf("no deberia emitir un frame de sonda: %d bytes", len(got))
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// El rele desordena los datagramas: el flujo sale en orden, entero y sin
+// repetidos.
+func TestTunnelReordersDatagrams(t *testing.T) {
+	tr, _ := newTestTunnel(t)
+	tr.quiiPlaySent = true
+
+	var stream []byte
+	var want [][]byte
+	for i := 0; i < 40; i++ {
+		p := bytes.Repeat([]byte{byte(i + 1)}, 300+i*7)
+		want = append(want, p)
+		stream = append(stream, buildRbData(p, rbSrcIDBase, 0x04000006, uint32(i+2))...)
+	}
+	const start, mtu = uint32(0xFFFFF000), 520 // da la vuelta al contador
+	var grams [][]byte
+	for off := 0; off < len(stream); off += mtu {
+		end := min(off+mtu, len(stream))
+		raw := make([]byte, 0x1C+end-off)
+		putU32(raw, 0x00, rbMarker)
+		putU32(raw, 0x0C, start+uint32(off))
+		putU32(raw, 0x14, 0x00001900)
+		copy(raw[0x1C:], stream[off:end])
+		grams = append(grams, raw)
+	}
+	// El primero fija el origen; el resto se baraja en ventanas y se repite.
+	r := rand.New(rand.NewSource(1))
+	for i := 1; i+5 <= len(grams); i += 5 {
+		w := grams[i : i+5]
+		r.Shuffle(5, func(a, b int) { w[a], w[b] = w[b], w[a] })
+	}
+	for _, g := range grams {
+		feedDatagram(tr, g)
+		feedDatagram(tr, g)
+	}
+	for _, p := range want {
+		expectPayload(t, tr, p)
 	}
 }

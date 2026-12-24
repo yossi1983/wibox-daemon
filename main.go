@@ -41,6 +41,14 @@ type config struct {
 	channel  int
 	stream   int
 	baseURL  string
+	// stop corta la sesion de video en curso colgando antes.
+	stop <-chan struct{}
+	// dryOpen recorre la apertura entera sin mandar la orden: mide sin abrir.
+	dryOpen bool
+	// openBudget es lo maximo que puede pasar entre pulsar y mandar la orden.
+	openBudget time.Duration
+	// standbyEvery es cada cuanto se mantiene despierto el timbre; 0 lo apaga.
+	standbyEvery time.Duration
 	// discoveryURL es el host de query-hlrv2; vacio usa baseURL.
 	discoveryURL string
 	// remote activa la cadena remota propia cuando no hay via local.
@@ -83,6 +91,15 @@ type config struct {
 	warmAPI    string
 	warmRTSP   string
 	warmStream string
+}
+
+// envSeconds lee una duracion en segundos; lo ilegible o negativo vale def.
+func envSeconds(key string, def int) time.Duration {
+	n, err := strconv.Atoi(env(key, ""))
+	if err != nil || n < 0 {
+		n = def
+	}
+	return time.Duration(n) * time.Second
 }
 
 func env(key, def string) string {
@@ -146,6 +163,8 @@ func loadConfig() config {
 		openSettle:     settle,
 		videoLock:      env("WIBOX_VIDEO_LOCK", ""),
 		remoteBudget:   time.Duration(budget) * time.Second,
+		openBudget:     envSeconds("WIBOX_OPEN_BUDGET", 30),
+		standbyEvery:   envSeconds("WIBOX_STANDBY", 0),
 		controlSock:    env("WIBOX_CONTROL_SOCK", ""),
 		warmSeconds:    time.Duration(warmSecs) * time.Second,
 		warmAPI:        env("WIBOX_WARM_API", "http://127.0.0.1:1985"),
@@ -165,9 +184,10 @@ type openRecord struct {
 }
 
 type daemon struct {
-	cfg  config
-	auth *UserAuth
-	mu   sync.Mutex
+	standby *standbyLink
+	cfg     config
+	auth    *UserAuth
+	mu      sync.Mutex
 
 	// openFunc permite sustituir la apertura en los tests.
 	openFunc func(deviceID string) (int, string, error)
@@ -419,11 +439,28 @@ func deviceInfosFrom(resp *Response) []deviceInfo {
 	return out
 }
 
-// openDoor pide el token del dispositivo y abre la puerta por la via local.
+// openDoor abre la puerta por el primer camino que conteste. Mientras la orden no
+// haya salido se reintenta hasta agotar openBudget; despues, nunca.
 func (d *daemon) openDoor(deviceID string) (int, string, error) {
 	if d.cfg.pin == "" {
 		return -1, "", fmt.Errorf("falta WIBOX_UNLOCK_PASSWORD: el pin de apertura no se adivina")
 	}
+	budget := d.cfg.openBudget
+	if budget <= 0 {
+		budget = 30 * time.Second
+	}
+	deadline := time.Now().Add(budget)
+	for {
+		rc, expired, err := d.openOnce(deviceID, deadline)
+		if err == nil || !wasNotSent(err) || time.Until(deadline) < 2*time.Second {
+			return rc, expired, err
+		}
+		log.Printf("open: %v, se reintenta", err)
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+func (d *daemon) openOnce(deviceID string, deadline time.Time) (int, string, error) {
 	// Si el proceso de video tiene la sesion abierta, el timbre no admite una
 	// segunda: se le pide la apertura por su socket. Va antes que el login y
 	// el token porque no hacen falta para nada en ese camino.
@@ -435,6 +472,13 @@ func (d *daemon) openDoor(deviceID string) (int, string, error) {
 		// La sesion de video existe pero no consiguio abrir (tunel muerto,
 		// timeout). Un tunel nuevo si puede, asi que no se descarta.
 		log.Printf("open: la sesion de video no pudo abrir (%v), se prueba la via directa", cerr)
+	}
+
+	lanFirst := d.cfg.lanAddr != "" && !d.cfg.remoteOnly
+	if d.standby != nil && !lanFirst && d.cfg.remote && deviceID == d.cfg.deviceID {
+		rc, expired, err := d.standby.open(deadline, false)
+		d.recordOpen(deviceID, "remote", rc, err)
+		return rc, expired, err
 	}
 
 	if err := d.login(); err != nil {
@@ -455,7 +499,7 @@ func (d *daemon) openDoor(deviceID string) (int, string, error) {
 	password := encodeDevicePassword(token.AuthCode)
 
 	// La via local va primero: es mas rapida y el video no sale del edificio.
-	if d.cfg.lanAddr != "" && !d.cfg.remoteOnly {
+	if lanFirst {
 		client, err := DialQuii(d.cfg.lanAddr, key, password, d.cfg.channel, d.cfg.stream, 5*time.Second)
 		if err == nil {
 			defer client.Close()
@@ -468,7 +512,10 @@ func (d *daemon) openDoor(deviceID string) (int, string, error) {
 	if !d.cfg.remote {
 		return -1, "", fmt.Errorf("sin via local y la remota esta desactivada (WIBOX_REMOTE=0)")
 	}
-	rc, err := remoteOpen(d.cfg, d.auth.session, key, password)
+	cfg := d.cfg
+	cfg.deviceID = deviceID
+	cfg.remoteBudget = time.Until(deadline)
+	rc, err := remoteOpen(cfg, d.auth.session, key, password)
 	d.recordOpen(deviceID, "remote", rc, err)
 	return rc, token.Expired, err
 }
@@ -574,6 +621,9 @@ func (d *daemon) routes() http.Handler {
 		}
 		// Ventana caliente: con el guardian enganchado el tunel sigue montado
 		// aunque no haya nadie mirando, y por eso el timbre esta ocupado.
+		if d.standby != nil {
+			out["doorbell_awake"] = d.standby.isAwake()
+		}
 		out["warm_seconds"] = int(d.cfg.warmSeconds.Seconds())
 		out["warm_active"] = d.warmActive.Load()
 		d.writeJSON(w, 200, out)
@@ -617,6 +667,22 @@ func (d *daemon) routes() http.Handler {
 				})
 				return
 			}
+		}
+
+		// dry=1 mide el camino entero sin mandar la orden al rele.
+		if r.URL.Query().Get("dry") == "1" {
+			if d.standby == nil {
+				d.writeJSON(w, 409, map[string]any{"ok": false, "error": "dry necesita WIBOX_STANDBY"})
+				return
+			}
+			t0 := time.Now()
+			_, _, err := d.standby.open(t0.Add(30*time.Second), true)
+			out := map[string]any{"ok": err == nil, "dry": true, "ms": time.Since(t0).Milliseconds()}
+			if err != nil {
+				out["error"] = err.Error()
+			}
+			d.writeJSON(w, 200, out)
+			return
 		}
 
 		// Con wait=0 la llamada no espera a que el timbre despierte: si el
@@ -748,7 +814,11 @@ func main() {
 		go func() {
 			<-sigs
 			close(stop)
+			// Si esta a medio conectar no hay sesion que colgar.
+			time.Sleep(3 * time.Second)
+			os.Exit(0)
 		}()
+		cfg.stop = stop
 		fetch := func() (*videoCreds, error) {
 			if err := d.login(); err != nil {
 				return nil, err
@@ -872,6 +942,17 @@ func main() {
 		}
 		log.Printf("precalentado: sesion y servicios listos")
 	}()
+
+	// Enlace en espera: la apertura encuentra hechos el login, el broker y el
+	// despertar del timbre.
+	if cfg.standbyEvery > 0 && cfg.remote && cfg.deviceID != "" {
+		d.standby = newStandbyLink(d)
+		standbyStop := make(chan struct{})
+		standbySigs := make(chan os.Signal, 1)
+		signal.Notify(standbySigs, syscall.SIGINT, syscall.SIGTERM)
+		go func() { <-standbySigs; close(standbyStop) }()
+		go d.standby.run(cfg.standbyEvery, standbyStop)
+	}
 
 	if cfg.cloudCheck > 0 {
 		go d.watchCloud(cfg.cloudCheck)

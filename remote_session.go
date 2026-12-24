@@ -65,29 +65,57 @@ func (s *remoteSession) close() {
 	}
 }
 
-// establishRemote recorre la cadena remota hasta dejar un peer listo para el
-// tunel. El socket UDP es el mismo para natcheck, sonda y tunel: su puerto
-// local se anuncia en update-netinfo antes de sondear, y el timbre responde
-// ahi.
+// ustConfig junta lo que necesita el cliente MQTT.
+func ustConfig(cfg config, services *ustServices, session string) ustMqttConfig {
+	return ustMqttConfig{
+		BrokerURL: services.mqttURL(),
+		ClientID:  cfg.clientID,
+		DeviceID:  cfg.deviceID,
+		Session:   session,
+		Attempts:  cfg.remoteAttempts,
+		AwakePoll: cfg.remotePoll,
+		Budget:    cfg.remoteBudget,
+	}
+}
+
+// establishRemote recorre la cadena remota con un cliente MQTT propio.
 func establishRemote(cfg config, session string) (*remoteSession, error) {
 	if cfg.deviceID == "" {
 		return nil, fmt.Errorf("falta WIBOX_DEVICE_ID")
 	}
-
-	t0 := time.Now()
-	mark := func(etapa string) {
-		log.Printf("tiempo: %s %d ms", etapa, time.Since(t0).Milliseconds())
-	}
-
 	services, err := cachedUstServices(cfg)
 	if err != nil {
 		return nil, err
 	}
-	mark("discovery")
-	broker := services.mqttURL()
-	log.Printf("broker UST %s", brokerHost(broker))
-	if nat := services.testAddress(); nat != "" {
-		log.Printf("natcheck %s", nat)
+	m := newUstMqtt(ustConfig(cfg, services, session))
+	if err := m.connectAndRegister(); err != nil {
+		m.close()
+		return nil, err
+	}
+	budget := cfg.remoteBudget
+	if budget <= 0 {
+		budget = 240 * time.Second
+	}
+	s, err := establishWith(cfg, m, true, time.Now().Add(budget))
+	if err != nil {
+		m.close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// establishWith va desde un enlace MQTT registrado hasta un peer listo para el
+// tunel. El socket UDP es el mismo para natcheck, sonda y tunel: su puerto
+// local se anuncia en update-netinfo antes de sondear, y el timbre responde
+// ahi. Con owned la sesion cierra el MQTT al terminar; sin el, es del llamante.
+func establishWith(cfg config, m *ustMqtt, owned bool, deadline time.Time) (*remoteSession, error) {
+	t0 := time.Now()
+	mark := func(etapa string) {
+		log.Printf("tiempo: %s %d ms", etapa, time.Since(t0).Milliseconds())
+	}
+	services, err := cachedUstServices(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{})
@@ -103,28 +131,16 @@ func establishRemote(cfg config, session string) (*remoteSession, error) {
 	_ = conn.SetWriteBuffer(2 * 1024 * 1024)
 	localPort := conn.LocalAddr().(*net.UDPAddr).Port
 	localIPs := localIPv4s()
-	log.Printf("puerto UDP local %d, ips %v", localPort, localIPs)
 
-	m := newUstMqtt(ustMqttConfig{
-		BrokerURL: broker,
-		ClientID:  cfg.clientID,
-		DeviceID:  cfg.deviceID,
-		Session:   session,
-		Attempts:  cfg.remoteAttempts,
-		AwakePoll: cfg.remotePoll,
-		Budget:    cfg.remoteBudget,
-	})
-	info, sessionFlag, err := m.connectAndP2PConnect(localIPs, localPort, "")
+	info, sessionFlag, err := m.p2pConnect(localIPs, localPort, "", deadline)
 	if err != nil {
-		m.close()
 		conn.Close()
 		return nil, err
 	}
-	mark("mqtt+p2pconnect")
+	mark("p2pconnect")
 
 	s := &remoteSession{
 		conn:        conn,
-		mqtt:        m,
 		services:    services,
 		info:        info,
 		sessionFlag: sessionFlag,
@@ -133,16 +149,15 @@ func establishRemote(cfg config, session string) (*remoteSession, error) {
 
 	// Nuestro mapping externo, que el timbre necesita para responder.
 	if mapped := natcheckPublic(conn, services.testAddress()); mapped != nil {
-		log.Printf("natcheck mapped=%s", mapped)
 		if err := m.publishNetinfo(localIPs, localPort, mapped.IP.String(), mapped.Port); err != nil {
 			log.Printf("update-netinfo tras natcheck: %v", err)
 		}
 	}
-
 	mark("natcheck")
+
 	probe, err := runProbeWithHandshake(conn, info, sessionFlag, info.ResponseSessionID, localPort, 1500*time.Millisecond, 3)
 	if err != nil {
-		s.close()
+		conn.Close()
 		return nil, err
 	}
 	s.probe = probe
@@ -155,6 +170,10 @@ func establishRemote(cfg config, session string) (*remoteSession, error) {
 			log.Printf("handshake activo peer=%s", peer)
 			probe.peer = peer
 		}
+		mark("handshake")
+	}
+	if owned {
+		s.mqtt = m
 	}
 	return s, nil
 }

@@ -530,17 +530,21 @@ func (m *ustMqtt) waitDeviceAwake(timeout time.Duration) bool {
 	return false
 }
 
-// waitP2PConnectResponse devuelve los candidatos, o asleep=true si el servidor
-// ha dicho que el timbre esta dormido (para reintentar sin agotar el timeout).
+// waitP2PConnectResponse devuelve los candidatos. Si no llegan, el segundo valor
+// dice si el servidor daba el timbre por dormido.
 func (m *ustMqtt) waitP2PConnectResponse(sessionFlag string, timeout time.Duration) (*p2pConnectInfo, bool) {
+	asleep := false
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		obj, ok := m.pollMessage(500 * time.Millisecond)
 		if !ok {
 			continue
 		}
+		// Se anota pero no se corta: el estado llega antes que los candidatos
+		// y no es fiable.
 		if jsonCommand(obj) == "sub-device-state" && m.deviceAsleep(obj) {
-			return nil, true
+			asleep = true
+			continue
 		}
 		content, ok := obj["content"].(map[string]interface{})
 		if !ok {
@@ -564,7 +568,7 @@ func (m *ustMqtt) waitP2PConnectResponse(sessionFlag string, timeout time.Durati
 		}
 		return info, false
 	}
-	return nil, false
+	return nil, asleep
 }
 
 // buildSessionFlag arma el flag de 64 caracteres: letras al azar, el device id sin
@@ -591,8 +595,6 @@ func (m *ustMqtt) buildSessionFlag() string {
 	return flag
 }
 
-// connectAndP2PConnect ejecuta el flujo completo hasta tener candidatos:
-// unregister, register, sub-device-state, device-awaken y el bucle de p2pconnect.
 // publishNetinfo republica el estado de red con nuestro mapping externo. Hay que
 // repetirlo despues del natcheck: el timbre necesita saber donde responder.
 func (m *ustMqtt) publishNetinfo(localIPs []string, localUDPPort int, publicIP string, publicUDPPort int) error {
@@ -606,51 +608,63 @@ func (m *ustMqtt) publishNetinfo(localIPs []string, localUDPPort int, publicIP s
 	})
 }
 
-func (m *ustMqtt) connectAndP2PConnect(localIPs []string, localUDPPort int, publicIP string) (*p2pConnectInfo, string, error) {
+// connectAndRegister conecta con el broker y se registra, sin tocar el timbre.
+func (m *ustMqtt) connectAndRegister() error {
 	if err := m.connect(); err != nil {
-		return nil, "", err
+		return err
 	}
 	if err := m.publish("unregister", nil); err != nil {
-		return nil, "", err
+		return err
 	}
 	time.Sleep(100 * time.Millisecond)
 	if err := m.publish("register", nil); err != nil {
-		return nil, "", err
+		return err
 	}
-	if _, err := m.waitCommand("register", 10*time.Second); err != nil {
-		return nil, "", err
-	}
-	if err := m.publish("sub-device-state", ustSubDeviceState{DevID: []string{m.cfg.DeviceID}}); err != nil {
-		return nil, "", err
-	}
-	if err := m.publish("device-awaken", ustAwaken{DevID: m.cfg.DeviceID}); err != nil {
-		return nil, "", err
-	}
-	m.waitDeviceOnline(10 * time.Second)
+	_, err := m.waitCommand("register", 10*time.Second)
+	return err
+}
 
+// requestAwake se suscribe al estado del timbre y le pide que despierte.
+func (m *ustMqtt) requestAwake() error {
+	if err := m.publish("sub-device-state", ustSubDeviceState{DevID: []string{m.cfg.DeviceID}}); err != nil {
+		return err
+	}
+	return m.publish("device-awaken", ustAwaken{DevID: m.cfg.DeviceID})
+}
+
+func (m *ustMqtt) connectAndP2PConnect(localIPs []string, localUDPPort int, publicIP string) (*p2pConnectInfo, string, error) {
+	if err := m.connectAndRegister(); err != nil {
+		return nil, "", err
+	}
+	return m.p2pConnect(localIPs, localUDPPort, publicIP, time.Now().Add(m.cfg.Budget))
+}
+
+// p2pWait es la espera de cada p2pconnect. Las primeras son cortas: con el
+// timbre despierto contesta en menos de un segundo, y si justo esta
+// despertando conviene repetir pronto.
+func p2pWait(attempt int) time.Duration {
+	if attempt <= 12 {
+		return 2 * time.Second
+	}
+	return 12 * time.Second
+}
+
+// p2pConnect pide los candidatos sobre un enlace ya registrado. El aoffline de
+// sub-device-state no es fiable: medido el 5-nov-2026, el servidor daba el
+// timbre por dormido en el mismo minuto en que otro cliente obtenia candidatos.
+// Por eso se manda p2pconnect siempre y en cada vuelta se vuelve a despertar.
+func (m *ustMqtt) p2pConnect(localIPs []string, localUDPPort int, publicIP string, deadline time.Time) (*p2pConnectInfo, string, error) {
 	sessionFlag := m.buildSessionFlag()
 	requestSessionID := int64(rand.Uint32())
 
 	var info *p2pConnectInfo
-	deadline := time.Now().Add(m.cfg.Budget)
-	attempt := 0
-	for attempt < m.cfg.Attempts {
-		if time.Now().After(deadline) {
+	for attempt := 1; attempt <= m.cfg.Attempts; attempt++ {
+		left := time.Until(deadline)
+		if left <= 0 {
 			break
 		}
-		attempt++
-		// El aoffline de sub-device-state no es fiable: medido el 5-nov-2026,
-		// el servidor daba el timbre por dormido en el mismo minuto en que
-		// otro cliente obtenia candidatos y abria el tunel. Por eso aqui se
-		// manda p2pconnect SIEMPRE, y el estado/despertar solo se piden como
-		// intento adicional en cada vuelta.
-		if attempt > 1 {
-			if err := m.publish("sub-device-state", ustSubDeviceState{DevID: []string{m.cfg.DeviceID}}); err != nil {
-				return nil, "", err
-			}
-			if err := m.publish("device-awaken", ustAwaken{DevID: m.cfg.DeviceID}); err != nil {
-				return nil, "", err
-			}
+		if err := m.requestAwake(); err != nil {
+			return nil, "", err
 		}
 		content := ustP2PConnect{
 			DevID:         m.cfg.DeviceID,
@@ -665,16 +679,17 @@ func (m *ustMqtt) connectAndP2PConnect(localIPs []string, localUDPPort int, publ
 		if err := m.publish("p2pconnect", content); err != nil {
 			return nil, "", err
 		}
-		if r, wasAsleep := m.waitP2PConnectResponse(sessionFlag, 12*time.Second); r != nil {
+		wait := p2pWait(attempt)
+		if wait > left {
+			wait = left
+		}
+		r, asleep := m.waitP2PConnectResponse(sessionFlag, wait)
+		if r != nil {
 			info = r
 			break
-		} else if wasAsleep {
-			if attempt == 1 || attempt%20 == 0 || debugOn() {
-				log.Printf("p2p: el servidor da el timbre por dormido, se reintenta igual, intento %d/%d", attempt, m.cfg.Attempts)
-			}
-			// Las respuestas de dormido llegan en milisegundos: sin esta
-			// espera los intentos se agotan antes de que el timbre despierte.
-			time.Sleep(m.cfg.AwakePoll)
+		}
+		if asleep && (attempt == 1 || attempt%20 == 0 || debugOn()) {
+			log.Printf("p2p: el servidor da el timbre por dormido, se reintenta igual, intento %d/%d", attempt, m.cfg.Attempts)
 		}
 	}
 	if info == nil {

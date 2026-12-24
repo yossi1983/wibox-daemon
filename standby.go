@@ -1,0 +1,208 @@
+package main
+
+import (
+	"fmt"
+	"log"
+	"sync"
+	"time"
+)
+
+// Lo lento de una apertura no es abrir: es entrar en el cloud, conectar con el
+// broker y despertar al timbre. El enlace en espera tiene hechas las tres cosas
+// de antemano. No monta tunel ni pide video, asi que no ocupa la unica sesion
+// QUII del timbre y los demas vecinos lo pueden seguir usando.
+
+// standbyTokenTTL es cada cuanto se renueva el token del dispositivo. De paso
+// descubre si la sesion del cloud ha muerto antes de que alguien pulse.
+const standbyTokenTTL = 5 * time.Minute
+
+type standbyLink struct {
+	cfg      config
+	creds    func() (*DeviceToken, string, error)
+	services func(config) (*ustServices, error)
+
+	// mu lo tiene la ronda de mantenimiento o la apertura en curso, nunca las
+	// dos: ambas leen del mismo buzon MQTT.
+	mu      sync.Mutex
+	mqtt    *ustMqtt
+	token   *DeviceToken
+	session string
+	tokenAt time.Time
+
+	stateMu sync.Mutex
+	awake   bool
+	awakeAt time.Time
+}
+
+func newStandbyLink(d *daemon) *standbyLink {
+	return &standbyLink{
+		cfg:      d.cfg,
+		services: cachedUstServices,
+		creds: func() (*DeviceToken, string, error) {
+			if err := d.login(); err != nil {
+				return nil, "", err
+			}
+			var tok *DeviceToken
+			err := d.cloudCall(func() error {
+				var e error
+				tok, e = d.auth.DeviceToken(d.cfg.deviceID)
+				return e
+			})
+			return tok, d.auth.session, err
+		},
+	}
+}
+
+func (l *standbyLink) run(every time.Duration, stop <-chan struct{}) {
+	for {
+		l.mu.Lock()
+		if err := l.maintain(every); err != nil {
+			log.Printf("espera: %v", err)
+			l.dropLocked()
+		}
+		l.mu.Unlock()
+		select {
+		case <-stop:
+			l.mu.Lock()
+			l.dropLocked()
+			l.mu.Unlock()
+			return
+		case <-time.After(every):
+		}
+	}
+}
+
+func (l *standbyLink) dropLocked() {
+	if l.mqtt != nil {
+		l.mqtt.close()
+		l.mqtt = nil
+	}
+}
+
+// maintain renueva lo que haga falta y le pide al timbre que siga despierto.
+func (l *standbyLink) maintain(every time.Duration) error {
+	if l.token == nil || time.Since(l.tokenAt) > standbyTokenTTL {
+		if err := l.refreshToken(); err != nil {
+			return err
+		}
+	}
+	if l.mqtt == nil {
+		if err := l.dial(); err != nil {
+			return err
+		}
+	}
+	m := l.mqtt
+	if err := m.requestAwake(); err != nil {
+		return err
+	}
+	// El estado llega enseguida; no se espera mas para dejar paso a una
+	// apertura que este aguardando el cerrojo.
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		obj, ok := m.pollMessage(300 * time.Millisecond)
+		if !ok {
+			continue
+		}
+		switch {
+		case m.deviceOnline(obj):
+			l.setAwake(true)
+		case m.deviceAsleep(obj):
+			l.setAwake(false)
+		default:
+			continue
+		}
+		return nil
+	}
+	return nil
+}
+
+func (l *standbyLink) setAwake(on bool) {
+	l.stateMu.Lock()
+	defer l.stateMu.Unlock()
+	if l.awake != on || l.awakeAt.IsZero() {
+		log.Printf("espera: timbre despierto=%v", on)
+		l.awakeAt = time.Now()
+	}
+	l.awake = on
+}
+
+func (l *standbyLink) isAwake() bool {
+	l.stateMu.Lock()
+	defer l.stateMu.Unlock()
+	return l.awake
+}
+
+func (l *standbyLink) refreshToken() error {
+	tok, session, err := l.creds()
+	if err != nil {
+		return fmt.Errorf("token: %w", err)
+	}
+	if len(tok.DataEncodeKey) != 32 {
+		return fmt.Errorf("data-encode-key de %d bytes, se esperaban 32", len(tok.DataEncodeKey))
+	}
+	if session != l.session {
+		// La sesion viaja en la cabecera de cada mensaje MQTT.
+		l.dropLocked()
+	}
+	l.token, l.session, l.tokenAt = tok, session, time.Now()
+	return nil
+}
+
+func (l *standbyLink) dial() error {
+	services, err := l.services(l.cfg)
+	if err != nil {
+		return err
+	}
+	m := newUstMqtt(ustConfig(l.cfg, services, l.session))
+	if err := m.connectAndRegister(); err != nil {
+		m.close()
+		return err
+	}
+	l.mqtt = m
+	return nil
+}
+
+// open abre la puerta por el enlace ya montado. Si algo falla antes de mandar
+// la orden devuelve errNotSent y quien llama puede reintentar.
+func (l *standbyLink) open(deadline time.Time, dry bool) (int, string, error) {
+	t0 := time.Now()
+	l.mu.Lock()
+	if l.token == nil {
+		if err := l.refreshToken(); err != nil {
+			l.mu.Unlock()
+			return -1, "", notSent(err)
+		}
+	}
+	if l.mqtt == nil {
+		if err := l.dial(); err != nil {
+			l.mu.Unlock()
+			return -1, "", notSent(err)
+		}
+	}
+	key := []byte(l.token.DataEncodeKey)
+	expired := l.token.Expired
+	s, err := establishWith(l.cfg, l.mqtt, false, deadline)
+	if err != nil {
+		// Puede ser el enlace: el siguiente intento lo monta de cero.
+		l.dropLocked()
+		l.tokenAt = time.Time{}
+		l.mu.Unlock()
+		return -1, "", notSent(err)
+	}
+	cfg := l.cfg
+	cfg.dryOpen = dry
+	rc, hang, err := openOver(cfg, s, key, encodeDevicePassword(l.token.AuthCode), deadline)
+	log.Printf("open: respuesta en %d ms desde la pulsacion", time.Since(t0).Milliseconds())
+	// Se contesta ya y se cuelga por detras; hasta que cuelgue, el cerrojo
+	// evita que otra apertura choque con esta sesion.
+	go func() {
+		hang()
+		if err != nil {
+			// Token o enlace pueden ser los culpables: se renuevan.
+			l.dropLocked()
+			l.tokenAt = time.Time{}
+		}
+		l.mu.Unlock()
+	}()
+	return rc, expired, err
+}

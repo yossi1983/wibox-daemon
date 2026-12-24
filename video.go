@@ -220,6 +220,7 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 	t := newRbTunnel(s.conn, s.probe.peer, s.sessionFlag, key, password, cfg.channel, cfg.stream)
 	t.start()
 	defer t.close()
+	defer t.hangUp()
 
 	ready := make(chan struct{})
 	var readyOnce sync.Once
@@ -228,6 +229,8 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 	// mientras dura el video la API no puede montar otro tunel.
 	transparent := make(chan []byte, 16)
 	var unlockMu sync.Mutex
+	abort := make(chan struct{})
+	var abortOnce sync.Once
 	var ctl *controlServer
 	// Contadores publicados por el canal de control (otra gorutina): van en
 	// atomicos para no tener carreras con el bucle de frames.
@@ -241,7 +244,7 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 			// ventana en la que se peleaban por el timbre).
 			select {
 			case <-ready:
-			case <-time.After(40 * time.Second):
+			case <-time.After(8 * time.Second):
 				return -1, fmt.Errorf("la sesion de video no esta lista")
 			}
 			pkt, perr := encryptPacket(key, 0xFE, unlockBody(cfg.pin, 1, 1), 4, 0, 0, 0, 0)
@@ -258,7 +261,10 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 			select {
 			case resp := <-transparent:
 				return unlockResult(resp)
-			case <-time.After(15 * time.Second):
+			case <-time.After(4 * time.Second):
+				// Esta sesion no contesta: se suelta para que la via directa
+				// encuentre el timbre libre.
+				abortOnce.Do(func() { close(abort) })
 				return -1, fmt.Errorf("timeout esperando la respuesta de apertura")
 			}
 		}
@@ -402,6 +408,10 @@ func runVideo(cfg config, session string, key []byte, password string, out io.Wr
 
 	for {
 		select {
+		case <-cfg.stop:
+			return nil
+		case <-abort:
+			return fmt.Errorf("la sesion no contesta a la apertura")
 		case chunk, ok := <-t.incoming():
 			if !ok {
 				return fmt.Errorf("el tunel se cerro tras %d frames de video", videoFrames)

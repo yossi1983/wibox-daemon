@@ -43,6 +43,20 @@ func unlockResult(resp []byte) (int, error) {
 	return -1, fmt.Errorf("apertura rechazada: % x", resp)
 }
 
+// notSentError marca un fallo anterior a mandar la orden: reintentar no puede
+// abrir dos veces.
+type notSentError struct{ err error }
+
+func (e notSentError) Error() string { return e.err.Error() }
+func (e notSentError) Unwrap() error { return e.err }
+
+func notSent(err error) error { return notSentError{err} }
+
+func wasNotSent(err error) bool {
+	var e notSentError
+	return errors.As(err, &e)
+}
+
 // remoteOpen abre la puerta por la cadena remota propia: tunel RB-UDP hasta el
 // timbre y la misma orden QUII que por LAN. No depende del movil ni del SDK
 // del fabricante.
@@ -53,86 +67,106 @@ func remoteOpen(cfg config, session string, key []byte, password string) (int, e
 	if len(key) != 32 {
 		return -1, fmt.Errorf("data-encode-key de %d bytes, se esperaban 32", len(key))
 	}
+	budget := cfg.remoteBudget
+	if budget <= 0 {
+		budget = 240 * time.Second
+	}
+	deadline := time.Now().Add(budget)
 	s, err := establishRemote(cfg, session)
 	if err != nil {
-		return -1, err
+		return -1, notSent(err)
 	}
-	defer s.close()
-	if s.probe == nil || s.probe.peer == nil {
-		return -1, fmt.Errorf("sin peer para el tunel")
-	}
+	rc, hang, err := openOver(cfg, s, key, password, deadline)
+	hang()
+	return rc, err
+}
 
+// openOver monta el tunel sobre una sesion establecida y manda la orden de
+// apertura. La orden no sale nunca despues de deadline: una puerta que se abre
+// minutos despues de pulsar es peor que una que no se abre. hang cuelga y suelta
+// el timbre; hay que llamarla siempre.
+func openOver(cfg config, s *remoteSession, key []byte, password string, deadline time.Time) (rc int, hang func(), err error) {
+	if s.probe == nil || s.probe.peer == nil {
+		return -1, s.close, notSent(fmt.Errorf("sin peer para el tunel"))
+	}
 	tun := newRbTunnel(s.conn, s.probe.peer, s.sessionFlag, key, password, cfg.channel, cfg.stream)
 	tun.start()
-	defer tun.close()
+	hang = func() {
+		tun.hangUp()
+		tun.close()
+		s.close()
+	}
 
-	if err := tun.awaitConnected(20 * time.Second); err != nil {
-		return -1, err
+	if err := tun.awaitConnected(8 * time.Second); err != nil {
+		return -1, hang, notSent(err)
 	}
 	log.Printf("tunel RB-UDP conectado con %s", s.probe.peer)
 
 	// El setup lo manda el propio tunel en cuanto el timbre le asigna canal; aqui
 	// solo se espera el identificador y la respuesta.
-	if _, err := tun.awaitQuiiDestID(15 * time.Second); err != nil {
-		return -1, err
+	if _, err := tun.awaitQuiiDestID(8 * time.Second); err != nil {
+		return -1, hang, notSent(err)
 	}
 	setup, err := waitQuiiSetup(tun.incoming(), 8*time.Second)
 	if err != nil {
-		return -1, err
+		return -1, hang, notSent(err)
 	}
 	if setup[0] != 0xA9 {
-		return -1, fmt.Errorf("setup con tipo 0x%02x", setup[0])
+		return -1, hang, notSent(fmt.Errorf("setup con tipo 0x%02x", setup[0]))
 	}
 	if setup[9] != 0 {
-		return -1, fmt.Errorf("setup rechazado status=%d", setup[9])
+		return -1, hang, notSent(fmt.Errorf("setup rechazado status=%d", setup[9]))
 	}
 	if setup[10] != 2 || setup[11] != 1 {
-		return -1, fmt.Errorf("setup crypto=%d sha=%d", setup[10], setup[11])
+		return -1, hang, notSent(fmt.Errorf("setup crypto=%d sha=%d", setup[10], setup[11]))
 	}
 	log.Printf("setup QUII ok crypto=%d sha=%d", setup[10], setup[11])
+
+	if time.Now().After(deadline) {
+		return -1, hang, notSent(fmt.Errorf("se agoto el plazo para abrir"))
+	}
+
+	if cfg.dryOpen {
+		return 0, hang, nil
+	}
 
 	// El play va despues del setup, no antes: sin play el timbre no abre el
 	// flujo ni completa el play sync.
 	if err := tun.sendQuiiPlay(); err != nil {
-		return -1, err
+		return -1, hang, notSent(err)
 	}
-	log.Printf("play remoto enviado")
 
 	// La apertura va por el mismo canal transparente que en local: orden 4 con
 	// el SHA-256 del pin. Lo unico que cambia es el transporte.
 	pkt, err := encryptPacket(key, 0xFE, unlockBody(cfg.pin, 1, 1), 4, 0, 0, 0, 0)
 	if err != nil {
-		return -1, err
+		return -1, hang, notSent(err)
 	}
 	if err := tun.sendQuii(pkt); err != nil {
-		return -1, err
+		return -1, hang, notSent(err)
 	}
 
-	deadline := time.After(20 * time.Second)
+	timeout := time.After(10 * time.Second)
 	var buf []byte
 	for {
 		select {
 		case chunk, ok := <-tun.incoming():
 			if !ok {
-				return -1, fmt.Errorf("el tunel se cerro esperando la respuesta de apertura")
+				return -1, hang, fmt.Errorf("el tunel se cerro esperando la respuesta de apertura")
 			}
 			buf = append(buf, chunk...)
-			for {
-				p, used, derr := decodeQuiiPacket(key, buf)
-				if derr != nil {
-					if errors.Is(derr, errShortPacket) {
-						break
-					}
-					return -1, derr
+			var resp []byte
+			_, buf = consumeQuiiPacketsWith(key, buf, func(p *packet) {
+				if p.Type == 0xFE && (p.B13 == 4 || p.B14 == 4) {
+					resp = p.Command
 				}
-				buf = buf[used:]
-				if p.Type != 0xFE || (p.B13 != 4 && p.B14 != 4) {
-					continue
-				}
-				return unlockResult(p.Command)
+			})
+			if resp != nil {
+				rc, err := unlockResult(resp)
+				return rc, hang, err
 			}
-		case <-deadline:
-			return -1, fmt.Errorf("timeout esperando la respuesta de apertura")
+		case <-timeout:
+			return -1, hang, fmt.Errorf("timeout esperando la respuesta de apertura")
 		}
 	}
 }

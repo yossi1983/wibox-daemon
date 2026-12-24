@@ -68,6 +68,8 @@ type rbTunnel struct {
 	rxStreamKnown        bool
 	rxStreamPackets      int
 	rxKcpBuffer          []byte
+	rxPending            map[uint32][]byte
+	rxGapSince           time.Time
 	connectID            uint32
 	peerLogicID          uint32
 	flowSent             bool
@@ -132,11 +134,54 @@ func (t *rbTunnel) close() {
 }
 
 func (t *rbTunnel) awaitConnected(timeout time.Duration) error {
-	select {
-	case <-t.connected:
-		return nil
-	case <-time.After(timeout):
-		return fmt.Errorf("tunel RB-UDP sin conectar en %s", timeout)
+	deadline := time.After(timeout)
+	// El bootstrap es un solo datagrama UDP: si se pierde hay que repetirlo.
+	again := time.NewTicker(time.Second)
+	defer again.Stop()
+	for {
+		select {
+		case <-t.connected:
+			return nil
+		case <-again.C:
+			t.mu.Lock()
+			if t.laneLocalID == 0 {
+				t.sendControl(ctrlBootstrap, 0, 0x01000000, 0, 0)
+			}
+			t.mu.Unlock()
+		case <-deadline:
+			return fmt.Errorf("tunel RB-UDP sin conectar en %s", timeout)
+		}
+	}
+}
+
+// hangUp cuelga la sesion QUII con la orden transparente 1, la misma que en LAN.
+// Si se corta en seco el timbre sigue ocupado mas de un minuto y nadie mas del
+// edificio puede usarlo.
+func (t *rbTunnel) hangUp() {
+	pkt, err := encryptPacket(t.key, 0xFE, []byte{0}, 1, 0, 0, 0, 0)
+	if err != nil || t.sendQuii(pkt) != nil {
+		return
+	}
+	deadline := time.After(700 * time.Millisecond)
+	var buf []byte
+	for {
+		select {
+		case chunk := <-t.quiiIncoming:
+			buf = append(buf, chunk...)
+			done := false
+			_, buf = consumeQuiiPacketsWith(t.key, buf, func(p *packet) {
+				if p.Type == 0xFE && (p.B13 == 1 || p.B14 == 1) {
+					done = true
+				}
+			})
+			if done {
+				log.Printf("tunel: sesion colgada, timbre libre")
+				return
+			}
+		case <-deadline:
+			log.Printf("tunel: colgado enviado, sin confirmacion")
+			return
+		}
 	}
 }
 
@@ -158,7 +203,7 @@ func (t *rbTunnel) awaitQuiiDestID(timeout time.Duration) (uint32, error) {
 		if dest != 0 {
 			return dest, nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 	return 0, fmt.Errorf("el timbre no asigno destino KCP en %s", timeout)
 }
@@ -216,8 +261,11 @@ func (t *rbTunnel) receiveLoop() {
 			return
 		default:
 		}
-		_ = t.conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_ = t.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 		n, _, err := t.conn.ReadFromUDP(buf)
+		t.mu.Lock()
+		t.skipLostGap(time.Now())
+		t.mu.Unlock()
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
@@ -329,61 +377,130 @@ func (t *rbTunnel) handleDataPayload(raw []byte) {
 	if len(buffer) == 0 {
 		return
 	}
-	packetLocalID := readU32(raw, 0x0C)
-	// Hueco: se perdio un datagrama o llego desordenado. Antes se descartaba
-	// todo el resto del flujo para siempre y el video se quedaba congelado en
-	// los primeros frames. Se resincroniza y se sigue: el H264 tolera mejor un
-	// hueco que un flujo muerto.
-	if t.rxStreamKnown && t.rxStreamNextRemoteID != packetLocalID {
-		log.Printf("tunel: hueco en el flujo, esperado=%d llego=%d (resincronizo)", t.rxStreamNextRemoteID, packetLocalID)
-		t.rxKcpBuffer = nil
-		t.rxStreamKnown = false
-	}
-	if !t.rxStreamKnown || t.rxStreamNextRemoteID == packetLocalID {
-		t.rxStreamKnown = true
-		t.rxStreamNextRemoteID = packetLocalID + uint32(len(buffer))
-		t.rxKcpBuffer = append(t.rxKcpBuffer, buffer...)
-		offset := 0
-		frames := 0
-		for offset+0x18 <= len(t.rxKcpBuffer) {
-			if readU32(t.rxKcpBuffer, offset) != 0xFFFFFFFF {
-				break
-			}
-			packetLen := int(readU32(t.rxKcpBuffer, offset+4))
-			if packetLen < 0x18 || packetLen > 20*1024*1024 {
-				break
-			}
-			if packetLen > len(t.rxKcpBuffer)-offset {
-				break
-			}
-			frame := make([]byte, packetLen)
-			copy(frame, t.rxKcpBuffer[offset:offset+packetLen])
-			t.dispatchKcpFrame(frame)
-			offset += packetLen
-			frames++
-		}
-		t.rxKcpBuffer = t.rxKcpBuffer[offset:]
-		// Nunca se emite el buffer crudo como si fuera un paquete QUII: esos
-		// bytes entran en el flujo del demuxer, lo desalinean y a partir de ahi
-		// se pierde casi toda la media (medido: 102 frames offline contra 5 en
-		// vivo por la misma sesion). Solo se emiten payloads de frames KCP.
-		//
-		// Si la cabeza del buffer no es un marco valido y ya se acumulo de mas,
-		// se avanza un byte para resincronizar en vez de arrastrarlo para
-		// siempre.
-		if frames == 0 {
-			if len(t.rxKcpBuffer) >= kcpResyncLimit {
-				t.rxKcpBuffer = t.rxKcpBuffer[1:]
-			}
-			if len(t.rxKcpBuffer) > kcpMaxBuffer {
-				log.Printf("tunel: %d bytes sin marco valido, se descartan", len(t.rxKcpBuffer))
-				t.rxKcpBuffer = nil
-			}
-		}
-	}
+	t.receiveOrdered(readU32(raw, 0x0C), buffer, time.Now())
 	// ACK acumulativo, tambien para duplicados y desordenados.
 	t.sendControl(ctrlEstablished, readU32(raw, 0x08), readU32(raw, 0x04), t.laneLocalID, t.rxStreamNextRemoteID)
 	t.rxStreamPackets++
+}
+
+// Limites de la espera por un datagrama que falta. El rele desordena mucho y
+// casi todos llegan unos milisegundos despues; pasado el plazo se da por
+// perdido y se sigue, que el H264 tolera mejor un hueco que un flujo muerto.
+const (
+	rxGapWait       = 300 * time.Millisecond
+	rxPendingMax    = 512
+	rxRestartWindow = 1 << 20
+)
+
+// receiveOrdered entrega el flujo en orden. El identificador del datagrama es la
+// posicion de su primer byte, como en TCP: lo adelantado se guarda hasta que
+// llega lo que falta y lo repetido se descarta.
+func (t *rbTunnel) receiveOrdered(id uint32, data []byte, now time.Time) {
+	if !t.rxStreamKnown {
+		t.rxStreamKnown = true
+		t.rxStreamNextRemoteID = id
+	}
+	diff := int32(id - t.rxStreamNextRemoteID)
+	switch {
+	case diff < -rxRestartWindow || diff > rxRestartWindow:
+		// Un salto asi no es desorden: el timbre ha empezado otro flujo.
+		t.rxKcpBuffer, t.rxPending = nil, nil
+		t.rxStreamNextRemoteID = id
+	case diff < 0:
+		return
+	case diff > 0:
+		if t.rxPending == nil {
+			t.rxPending = map[uint32][]byte{}
+		}
+		if len(t.rxPending) == 0 {
+			t.rxGapSince = now
+		}
+		t.rxPending[id] = append([]byte(nil), data...)
+		t.skipLostGap(now)
+		return
+	}
+	t.appendStream(data)
+	t.drainPending(now)
+}
+
+func (t *rbTunnel) appendStream(data []byte) {
+	t.rxStreamNextRemoteID += uint32(len(data))
+	t.rxKcpBuffer = append(t.rxKcpBuffer, data...)
+	t.parseKcpBuffer()
+}
+
+func (t *rbTunnel) drainPending(now time.Time) {
+	for {
+		data, ok := t.rxPending[t.rxStreamNextRemoteID]
+		if !ok {
+			break
+		}
+		delete(t.rxPending, t.rxStreamNextRemoteID)
+		t.appendStream(data)
+		t.rxGapSince = now
+	}
+	for id := range t.rxPending {
+		if int32(id-t.rxStreamNextRemoteID) < 0 {
+			delete(t.rxPending, id)
+		}
+	}
+}
+
+// skipLostGap salta al primer datagrama guardado cuando el que falta no llega.
+func (t *rbTunnel) skipLostGap(now time.Time) {
+	if len(t.rxPending) == 0 || (now.Sub(t.rxGapSince) < rxGapWait && len(t.rxPending) < rxPendingMax) {
+		return
+	}
+	first, best := uint32(0), int32(-1)
+	for id := range t.rxPending {
+		if d := int32(id - t.rxStreamNextRemoteID); best < 0 || d < best {
+			first, best = id, d
+		}
+	}
+	log.Printf("tunel: %d bytes perdidos en el flujo, se sigue", best)
+	t.rxKcpBuffer = nil
+	t.rxStreamNextRemoteID = first
+	t.drainPending(now)
+}
+
+func (t *rbTunnel) parseKcpBuffer() {
+	offset := 0
+	frames := 0
+	for offset+0x18 <= len(t.rxKcpBuffer) {
+		if readU32(t.rxKcpBuffer, offset) != 0xFFFFFFFF {
+			break
+		}
+		packetLen := int(readU32(t.rxKcpBuffer, offset+4))
+		if packetLen < 0x18 || packetLen > 20*1024*1024 {
+			break
+		}
+		if packetLen > len(t.rxKcpBuffer)-offset {
+			break
+		}
+		frame := make([]byte, packetLen)
+		copy(frame, t.rxKcpBuffer[offset:offset+packetLen])
+		t.dispatchKcpFrame(frame)
+		offset += packetLen
+		frames++
+	}
+	t.rxKcpBuffer = t.rxKcpBuffer[offset:]
+	// Nunca se emite el buffer crudo como si fuera un paquete QUII: esos
+	// bytes entran en el flujo del demuxer, lo desalinean y a partir de ahi
+	// se pierde casi toda la media (medido: 102 frames offline contra 5 en
+	// vivo por la misma sesion). Solo se emiten payloads de frames KCP.
+	//
+	// Si la cabeza del buffer no es un marco valido y ya se acumulo de mas,
+	// se avanza un byte para resincronizar en vez de arrastrarlo para
+	// siempre.
+	if frames == 0 {
+		if len(t.rxKcpBuffer) >= kcpResyncLimit {
+			t.rxKcpBuffer = t.rxKcpBuffer[1:]
+		}
+		if len(t.rxKcpBuffer) > kcpMaxBuffer {
+			log.Printf("tunel: %d bytes sin marco valido, se descartan", len(t.rxKcpBuffer))
+			t.rxKcpBuffer = nil
+		}
+	}
 }
 
 func (t *rbTunnel) dispatchKcpFrame(frame []byte) {
