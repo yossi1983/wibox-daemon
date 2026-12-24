@@ -30,10 +30,15 @@ type standbyLink struct {
 	session string
 	tokenAt time.Time
 	fails   int
+	held    *heldTunnel
+	retryAt time.Time
+	backoff time.Duration
+	pingAt  time.Time
 
-	stateMu sync.Mutex
-	awake   bool
-	awakeAt time.Time
+	stateMu   sync.Mutex
+	awake     bool
+	awakeAt   time.Time
+	heldSince time.Time
 }
 
 func newStandbyLink(d *daemon) *standbyLink {
@@ -59,7 +64,10 @@ func (l *standbyLink) run(every time.Duration, stop <-chan struct{}) {
 	for {
 		wait := every
 		err := l.renew()
-		if err == nil {
+		if err == nil && l.cfg.keepUDP {
+			wait = heldBeat
+			err = l.hold(every)
+		} else if err == nil {
 			err = l.ping()
 		}
 		if err != nil {
@@ -73,6 +81,7 @@ func (l *standbyLink) run(every time.Duration, stop <-chan struct{}) {
 		select {
 		case <-stop:
 			l.mu.Lock()
+			l.releaseHeld()
 			l.dropLocked()
 			l.mu.Unlock()
 			return
@@ -197,14 +206,18 @@ func (l *standbyLink) open(deadline time.Time, dry bool) (int, string, error) {
 			return -1, "", notSent(err)
 		}
 	}
+	key := []byte(l.token.DataEncodeKey)
+	expired := l.token.Expired
+	if rc, ok, err := l.openHeld(key, deadline, dry); ok {
+		log.Printf("open: respuesta en %d ms por el tunel montado", time.Since(t0).Milliseconds())
+		return rc, expired, err
+	}
 	if l.mqtt == nil {
 		if err := l.dial(); err != nil {
 			l.mu.Unlock()
 			return -1, "", notSent(err)
 		}
 	}
-	key := []byte(l.token.DataEncodeKey)
-	expired := l.token.Expired
 	// Si en este plazo no contesta nadie, el sospechoso es el enlace: mejor
 	// montarlo de nuevo que gastar en el todo el presupuesto.
 	linkDeadline := time.Now().Add(8 * time.Second)

@@ -73,6 +73,9 @@ type rbTunnel struct {
 	rxFirstID            uint32
 	txUnanswered         [][]byte
 	keepUnanswered       bool
+	holdSetup            bool
+	lastRx               time.Time
+	rxStatus             map[uint32]int
 	connectID            uint32
 	peerLogicID          uint32
 	flowSent             bool
@@ -327,6 +330,12 @@ func (t *rbTunnel) receiveLoop() {
 		if n < 4 {
 			continue
 		}
+		t.mu.Lock()
+		t.lastRx = time.Now()
+		if n >= 0x18 && t.rxStatus != nil {
+			t.rxStatus[readU32(buf, 0x14)&0xFFFF]++
+		}
+		t.mu.Unlock()
 		raw := make([]byte, n)
 		copy(raw, buf[:n])
 		totalDatagrams++
@@ -593,6 +602,9 @@ func (t *rbTunnel) handleConnectFrame(frame []byte) {
 		return
 	}
 	t.quiiDestID = resp.DestID
+	if t.holdSetup {
+		return
+	}
 	if t.setupProbeSent {
 		return
 	}

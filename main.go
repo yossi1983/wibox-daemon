@@ -49,6 +49,9 @@ type config struct {
 	openBudget time.Duration
 	// standbyEvery es cada cuanto se mantiene despierto el timbre; 0 lo apaga.
 	standbyEvery time.Duration
+	// keepUDP deja montado un tunel sin sesion QUII para que abrir sea casi
+	// inmediato.
+	keepUDP bool
 	// discoveryURL es el host de query-hlrv2; vacio usa baseURL.
 	discoveryURL string
 	// remote activa la cadena remota propia cuando no hay via local.
@@ -165,6 +168,7 @@ func loadConfig() config {
 		remoteBudget:   time.Duration(budget) * time.Second,
 		openBudget:     envSeconds("WIBOX_OPEN_BUDGET", 30),
 		standbyEvery:   envSeconds("WIBOX_STANDBY", 0),
+		keepUDP:        envFlag("WIBOX_KEEP_ALIVE_UDP"),
 		controlSock:    env("WIBOX_CONTROL_SOCK", ""),
 		warmSeconds:    time.Duration(warmSecs) * time.Second,
 		warmAPI:        env("WIBOX_WARM_API", "http://127.0.0.1:1985"),
@@ -623,6 +627,9 @@ func (d *daemon) routes() http.Handler {
 		// aunque no haya nadie mirando, y por eso el timbre esta ocupado.
 		if d.standby != nil {
 			out["doorbell_awake"] = d.standby.isAwake()
+			if d.cfg.keepUDP {
+				out["udp_tunnel_s"] = d.standby.heldFor()
+			}
 		}
 		out["warm_seconds"] = int(d.cfg.warmSeconds.Seconds())
 		out["warm_active"] = d.warmActive.Load()

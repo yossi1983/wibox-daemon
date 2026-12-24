@@ -103,56 +103,63 @@ func openOver(cfg config, s *remoteSession, key []byte, password string, deadlin
 	}
 	log.Printf("tunel RB-UDP conectado con %s", s.probe.peer)
 
+	rc, err = unlockOver(cfg, tun, key, deadline, 3*time.Second)
+	return rc, hang, err
+}
+
+// unlockOver abre la sesion QUII sobre un tunel conectado y manda la orden. wait
+// es lo que se espera a cada respuesta previa a la orden.
+func unlockOver(cfg config, tun *rbTunnel, key []byte, deadline time.Time, wait time.Duration) (int, error) {
 	// El setup lo manda el propio tunel en cuanto el timbre le asigna canal; aqui
 	// solo se espera el identificador y la respuesta.
 	var setup []byte
-	err = tun.whileResending(func() error {
-		if _, err := tun.awaitQuiiDestID(3 * time.Second); err != nil {
+	err := tun.whileResending(func() error {
+		if _, err := tun.awaitQuiiDestID(wait); err != nil {
 			return err
 		}
 		var err error
-		setup, err = waitQuiiSetup(tun.incoming(), 3*time.Second)
+		setup, err = waitQuiiSetup(tun.incoming(), wait)
 		return err
 	})
 	if err != nil {
-		return -1, hang, notSent(err)
+		return -1, notSent(err)
 	}
 	if setup[0] != 0xA9 {
-		return -1, hang, notSent(fmt.Errorf("setup con tipo 0x%02x", setup[0]))
+		return -1, notSent(fmt.Errorf("setup con tipo 0x%02x", setup[0]))
 	}
 	if setup[9] != 0 {
-		return -1, hang, notSent(fmt.Errorf("setup rechazado status=%d", setup[9]))
+		return -1, notSent(fmt.Errorf("setup rechazado status=%d", setup[9]))
 	}
 	if setup[10] != 2 || setup[11] != 1 {
-		return -1, hang, notSent(fmt.Errorf("setup crypto=%d sha=%d", setup[10], setup[11]))
+		return -1, notSent(fmt.Errorf("setup crypto=%d sha=%d", setup[10], setup[11]))
 	}
 	log.Printf("setup QUII ok crypto=%d sha=%d", setup[10], setup[11])
 
 	if time.Now().After(deadline) {
-		return -1, hang, notSent(fmt.Errorf("se agoto el plazo para abrir"))
+		return -1, notSent(fmt.Errorf("se agoto el plazo para abrir"))
 	}
 
 	if cfg.dryOpen {
-		return 0, hang, nil
+		return 0, nil
 	}
 
 	// El play va despues del setup, no antes: sin play el timbre no abre el
 	// flujo ni completa el play sync.
 	if err := tun.sendQuiiPlay(); err != nil {
-		return -1, hang, notSent(err)
+		return -1, notSent(err)
 	}
 
 	// La apertura va por el mismo canal transparente que en local: orden 4 con
 	// el SHA-256 del pin. Lo unico que cambia es el transporte.
 	pkt, err := encryptPacket(key, 0xFE, unlockBody(cfg.pin, 1, 1), 4, 0, 0, 0, 0)
 	if err != nil {
-		return -1, hang, notSent(err)
+		return -1, notSent(err)
 	}
 	if err := tun.sendQuii(pkt); err != nil {
-		return -1, hang, notSent(err)
+		return -1, notSent(err)
 	}
 
-	rc = -1
+	rc := -1
 	err = tun.whileResending(func() error {
 		resp, err := waitUnlockReply(tun.incoming(), key, 8*time.Second)
 		if err != nil {
@@ -161,7 +168,7 @@ func openOver(cfg config, s *remoteSession, key []byte, password string, deadlin
 		rc, err = unlockResult(resp)
 		return err
 	})
-	return rc, hang, err
+	return rc, err
 }
 
 // waitUnlockReply espera la respuesta a la orden 4 entre lo demas que llegue.
