@@ -40,7 +40,7 @@ WIBOX_TRICKLE_MS="$(value trickle_ms)"
 WIBOX_LOCK_WAIT="$(value lock_wait)"
 WIBOX_WARM_SECONDS="$(value warm_seconds)"
 WIBOX_STANDBY="$(value standby_seconds)"
-WIBOX_STANDBY="${WIBOX_STANDBY:-20}"
+WIBOX_STANDBY="${WIBOX_STANDBY:-60}"
 WIBOX_FILLER_FILE=/data/filler.h264
 
 for required in WIBOX_ACCOUNT WIBOX_PASSWORD WIBOX_DEVICE_ID WIBOX_UNLOCK_PASSWORD; do
