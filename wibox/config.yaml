@@ -41,6 +41,7 @@ options:
   play_resends: 3
   video_all_frames: false
   open_settle: 75
+  open_hold: 5
   trickle_ms: 20
   lock_wait: 300
   warm_seconds: 180
@@ -69,6 +70,7 @@ schema:
   play_resends: int(0,50)
   video_all_frames: bool
   open_settle: int(0,600)
+  open_hold: int(0,30)?
   trickle_ms: int(0,1000)
   lock_wait: int(0,3600)
   warm_seconds: int(0,3600)
