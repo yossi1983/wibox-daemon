@@ -78,6 +78,9 @@ type config struct {
 	// openSettle es lo que espera el proceso de video tras una apertura, porque
 	// el timbre sigue con esa sesion QUII y no le deja montar el tunel.
 	openSettle time.Duration
+	// openHold es lo que se mantiene la llamada tras abrir, para que el
+	// abrepuertas termine antes de colgar.
+	openHold time.Duration
 	// cloudCheck es cada cuanto se comprueba el login y la lista contra el
 	// cloud para publicarlo en /status. 0 lo desactiva.
 	cloudCheck time.Duration
@@ -164,6 +167,7 @@ func loadConfig() config {
 		haStream:       env("WIBOX_HA_STREAM", ""),
 		openCooldown:   time.Duration(cooldown) * time.Second,
 		openSettle:     settle,
+		openHold:       envSeconds("WIBOX_OPEN_HOLD", 5),
 		videoLock:      env("WIBOX_VIDEO_LOCK", ""),
 		remoteBudget:   time.Duration(budget) * time.Second,
 		openBudget:     envSeconds("WIBOX_OPEN_BUDGET", 30),

@@ -213,7 +213,12 @@ func (l *standbyLink) openHeld(key []byte, deadline time.Time, dry bool) (rc int
 	} else {
 		rc, err = sendUnlock(l.cfg, h.tun, key, deadline, heldTry)
 		if err == nil || rc == -10029 {
+			opened := err == nil
 			go func() {
+				if opened {
+					order := func() (int, error) { return sendOrder(l.cfg, h.tun, key, liveOrderWait) }
+					holdCall(l.cfg, order, l.publishLive(""))
+				}
 				h.tun.hangUp()
 				release()
 			}()
