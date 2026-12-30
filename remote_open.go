@@ -76,9 +76,9 @@ func remoteOpen(cfg config, session string, key []byte, password string) (int, e
 	if err != nil {
 		return -1, notSent(err)
 	}
-	rc, order, hang, err := openOver(cfg, s, key, password, deadline)
+	rc, call, hang, err := openOver(cfg, s, key, password, deadline)
 	if err == nil && !cfg.dryOpen {
-		holdCall(cfg, order, func(*liveHold) {})
+		holdCall(cfg, call, func(*liveHold) {})
 	}
 	hang()
 	return rc, err
@@ -86,16 +86,19 @@ func remoteOpen(cfg config, session string, key []byte, password string) (int, e
 
 // openOver monta el tunel sobre una sesion establecida y manda la orden de
 // apertura. La orden no sale nunca despues de deadline: una puerta que se abre
-// minutos despues de pulsar es peor que una que no se abre. order repite la
-// orden por la misma sesion mientras no se cuelgue. hang cuelga y suelta
+// minutos despues de pulsar es peor que una que no se abre. call es la
+// llamada en curso mientras no se cuelgue. hang cuelga y suelta
 // el timbre; hay que llamarla siempre.
-func openOver(cfg config, s *remoteSession, key []byte, password string, deadline time.Time) (rc int, order func() (int, error), hang func(), err error) {
+func openOver(cfg config, s *remoteSession, key []byte, password string, deadline time.Time) (rc int, call *openCall, hang func(), err error) {
 	if s.probe == nil || s.probe.peer == nil {
 		return -1, nil, s.close, notSent(fmt.Errorf("sin peer para el tunel"))
 	}
 	tun := newRbTunnel(s.conn, s.probe.peer, s.sessionFlag, key, password, cfg.channel, cfg.stream)
 	tun.start()
 	hang = func() {
+		if call != nil {
+			call.stop()
+		}
 		tun.hangUp()
 		tun.close()
 		s.close()
@@ -109,9 +112,8 @@ func openOver(cfg config, s *remoteSession, key []byte, password string, deadlin
 	if err := openQuii(tun, 3*time.Second); err != nil {
 		return -1, nil, hang, notSent(err)
 	}
-	rc, err = sendUnlock(cfg, tun, key, deadline, 8*time.Second)
-	order = func() (int, error) { return sendOrder(cfg, tun, key, liveOrderWait) }
-	return rc, order, hang, err
+	call, rc, err = openOnCall(cfg, tun, key, deadline, openMediaWait)
+	return rc, call, hang, err
 }
 
 // openQuii abre la sesion QUII sobre un tunel conectado.
@@ -137,50 +139,4 @@ func openQuii(tun *rbTunnel, wait time.Duration) error {
 	log.Printf("setup QUII ok crypto=%d sha=%d", setup[10], setup[11])
 
 	return nil
-}
-
-// sendUnlock manda la orden por una sesion QUII ya abierta.
-func sendUnlock(cfg config, tun *rbTunnel, key []byte, deadline time.Time, wait time.Duration) (int, error) {
-	if time.Now().After(deadline) {
-		return -1, notSent(fmt.Errorf("se agoto el plazo para abrir"))
-	}
-
-	if cfg.dryOpen {
-		return 0, nil
-	}
-
-	// El play va despues del setup, no antes: sin play el timbre no abre el
-	// flujo ni completa el play sync.
-	if err := tun.sendQuiiPlay(); err != nil {
-		return -1, notSent(err)
-	}
-
-	// La apertura va por el mismo canal transparente que en local: orden 4 con
-	// el SHA-256 del pin. Lo unico que cambia es el transporte.
-	return sendOrder(cfg, tun, key, wait)
-}
-
-// waitUnlockReply espera la respuesta a la orden 4 entre lo demas que llegue.
-func waitUnlockReply(in <-chan []byte, key []byte, timeout time.Duration) ([]byte, error) {
-	deadline := time.After(timeout)
-	var buf, resp []byte
-	for {
-		select {
-		case chunk, ok := <-in:
-			if !ok {
-				return nil, fmt.Errorf("el tunel se cerro esperando la respuesta de apertura")
-			}
-			buf = append(buf, chunk...)
-			_, buf = consumeQuiiPacketsWith(key, buf, func(p *packet) {
-				if p.Type == 0xFE && (p.B13 == 4 || p.B14 == 4) {
-					resp = p.Command
-				}
-			})
-			if resp != nil {
-				return resp, nil
-			}
-		case <-deadline:
-			return nil, fmt.Errorf("timeout esperando la respuesta de apertura")
-		}
-	}
 }

@@ -202,13 +202,22 @@ func (l *standbyLink) dial() error {
 // la orden devuelve errNotSent y quien llama puede reintentar.
 func (l *standbyLink) open(deadline time.Time, dry bool) (int, string, error) {
 	t0 := time.Now()
-	if !dry {
-		if rc, expired, ok := l.openLive(); ok {
-			log.Printf("open: respuesta en %d ms por la llamada abierta", time.Since(t0).Milliseconds())
-			return rc, expired, nil
+	// Si hay otra apertura en marcha, su llamada sirve en cuanto este viva.
+	for {
+		if !dry {
+			if rc, expired, ok := l.openLive(); ok {
+				log.Printf("open: respuesta en %d ms por la llamada abierta", time.Since(t0).Milliseconds())
+				return rc, expired, nil
+			}
 		}
+		if l.mu.TryLock() {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			return -1, "", notSent(fmt.Errorf("el timbre sigue ocupado con otra apertura"))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	l.mu.Lock()
 	if l.token == nil {
 		if err := l.refreshToken(); err != nil {
 			l.mu.Unlock()
@@ -242,13 +251,13 @@ func (l *standbyLink) open(deadline time.Time, dry bool) (int, string, error) {
 	}
 	cfg := l.cfg
 	cfg.dryOpen = dry
-	rc, order, hang, err := openOver(cfg, s, key, encodeDevicePassword(l.token.AuthCode), deadline)
+	rc, call, hang, err := openOver(cfg, s, key, encodeDevicePassword(l.token.AuthCode), deadline)
 	log.Printf("open: respuesta en %d ms desde la pulsacion", time.Since(t0).Milliseconds())
 	// Se contesta ya y se cuelga por detras; hasta que cuelgue, el cerrojo
 	// evita que otra apertura choque con esta sesion.
 	go func() {
 		if err == nil && !dry {
-			holdCall(l.cfg, order, l.publishLive(expired))
+			holdCall(l.cfg, call, l.publishLive(expired))
 		}
 		hang()
 		// Un tropiezo suelto es del rele y el reintento va mas rapido con el

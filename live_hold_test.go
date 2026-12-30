@@ -31,7 +31,14 @@ func TestTapUsesAndExtendsOpenCall(t *testing.T) {
 	order := func() (int, error) { n.Add(1); return 0, nil }
 	done := make(chan time.Duration, 1)
 	t0 := time.Now()
-	go func() { holdCall(l.cfg, order, l.publishLive("x")); done <- time.Since(t0) }()
+	go func() {
+		publish := l.publishLive("x")
+		v := newLiveHold(l.cfg.openHold, order)
+		publish(v)
+		v.wait(liveRepeat)
+		publish(nil)
+		done <- time.Since(t0)
+	}()
 	time.Sleep(250 * time.Millisecond)
 	rc, exp, err := l.open(time.Now().Add(time.Second), false)
 	if rc != 0 || exp != "x" || err != nil || n.Load() != 1 {
@@ -52,5 +59,18 @@ func TestHoldEndsWhenCallDies(t *testing.T) {
 	v.wait(100 * time.Millisecond)
 	if time.Since(t0) > time.Second {
 		t.Fatal("retiene una sesion muerta")
+	}
+}
+
+// Si la orden salio con el sonido, la primera imagen la repite.
+func TestHoldRepeatsOnFirstPicture(t *testing.T) {
+	var n atomic.Int32
+	v := newLiveHold(300*time.Millisecond, func() (int, error) { n.Add(1); return 0, nil })
+	pic := make(chan struct{})
+	v.picture = pic
+	time.AfterFunc(100*time.Millisecond, func() { close(pic) })
+	v.wait(150 * time.Millisecond)
+	if n.Load() != 2 {
+		t.Fatalf("%d ordenes, se esperaban imagen y repeticion", n.Load())
 	}
 }

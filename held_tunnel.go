@@ -211,19 +211,26 @@ func (l *standbyLink) openHeld(key []byte, deadline time.Time, dry bool) (rc int
 		}
 		err = fmt.Errorf("sin respuesta")
 	} else {
-		rc, err = sendUnlock(l.cfg, h.tun, key, deadline, heldTry)
+		var call *openCall
+		call, rc, err = openOnCall(l.cfg, h.tun, key, deadline, heldTry)
+		stop := func() {
+			if call != nil {
+				call.stop()
+			}
+		}
 		if err == nil || rc == -10029 {
 			opened := err == nil
 			go func() {
 				if opened {
-					order := func() (int, error) { return sendOrder(l.cfg, h.tun, key, liveOrderWait) }
-					holdCall(l.cfg, order, l.publishLive(""))
+					holdCall(l.cfg, call, l.publishLive(""))
 				}
+				stop()
 				h.tun.hangUp()
 				release()
 			}()
 			return rc, true, err
 		}
+		stop()
 	}
 	log.Printf("tunel montado: no sirve tras %s (%v), callado %s, recibido %s, %s", time.Since(h.since).Round(time.Second),
 		err, h.silence().Round(time.Millisecond), h.census(), h.tun.txState())

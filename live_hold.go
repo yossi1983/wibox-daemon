@@ -1,17 +1,15 @@
 package main
 
 import (
-	"fmt"
 	"log"
 	"sync"
 	"time"
 )
 
-// El timbre contesta "abierto" en cuanto acepta la orden, antes de que el
-// abrepuertas haya actuado. Colgar en ese instante puede cortar el pulso, asi
-// que la llamada se mantiene unos segundos. En ese rato se repite la orden una
-// vez, por si la primera llego antes de que el timbre tomara la linea, y las
-// pulsaciones nuevas entran por la llamada ya abierta.
+// Colgar nada mas contestar el timbre puede cortar el pulso del abrepuertas, asi
+// que la llamada se mantiene unos segundos. En ese rato se repite la orden con
+// la primera imagen y una vez mas despues, y las pulsaciones nuevas entran por
+// la llamada ya abierta.
 
 const (
 	// liveRepeat es cuando se repite la orden tras la primera respuesta.
@@ -23,6 +21,8 @@ const (
 type liveHold struct {
 	order func() (int, error)
 	hold  time.Duration
+	// picture avisa de la primera imagen si la orden salio con el sonido.
+	picture <-chan struct{}
 	// expired viaja con la llamada: lo devuelve la API en cada apertura.
 	expired string
 
@@ -52,20 +52,37 @@ func (v *liveHold) tap() (rc int, ok bool, err error) {
 	return rc, true, nil
 }
 
-// wait retiene la llamada hasta que vence y repite la orden una vez.
-func (v *liveHold) wait(repeat time.Duration) {
-	repeatAt := time.Now().Add(repeat)
-	repeated := repeat >= v.hold
+// repeat manda otra vez la orden y alarga la llamada.
+func (v *liveHold) repeat(why string) {
+	rc, err := v.order()
+	log.Printf("open: orden repetida (%s) rc=%d err=%v", why, rc, err)
+	if err != nil {
+		v.closed = true
+		return
+	}
+	v.until = time.Now().Add(v.hold)
+}
+
+// wait retiene la llamada hasta que vence. Repite la orden con la primera
+// imagen y una vez mas pasado un rato.
+func (v *liveHold) wait(after time.Duration) {
+	repeatAt := time.Now().Add(after)
+	repeated := after >= v.hold
 	for {
 		time.Sleep(50 * time.Millisecond)
 		v.mu.Lock()
+		select {
+		case <-v.picture:
+			v.picture = nil
+			if !v.closed {
+				v.repeat("primera imagen")
+			}
+			repeatAt = time.Now().Add(after)
+		default:
+		}
 		if !v.closed && !repeated && !time.Now().Before(repeatAt) {
 			repeated = true
-			rc, err := v.order()
-			log.Printf("open: orden repetida en la misma llamada rc=%d err=%v", rc, err)
-			if err != nil {
-				v.closed = true
-			}
+			v.repeat("por si acaso")
 		}
 		if v.closed || !time.Now().Before(v.until) {
 			v.closed = true
@@ -78,11 +95,12 @@ func (v *liveHold) wait(repeat time.Duration) {
 
 // holdCall retiene una llamada recien usada para abrir. publish la ofrece a las
 // pulsaciones que lleguen mientras dura.
-func holdCall(cfg config, order func() (int, error), publish func(*liveHold)) {
+func holdCall(cfg config, call *openCall, publish func(*liveHold)) {
 	if cfg.openHold <= 0 {
 		return
 	}
-	v := newLiveHold(cfg.openHold, order)
+	v := newLiveHold(cfg.openHold, func() (int, error) { return call.order(liveOrderWait) })
+	v.picture = call.pendingPicture()
 	publish(v)
 	t0 := time.Now()
 	v.wait(liveRepeat)
@@ -115,21 +133,4 @@ func (l *standbyLink) openLive() (int, string, bool) {
 		log.Printf("open: la llamada retenida no contesta: %v", err)
 	}
 	return rc, v.expired, ok
-}
-
-// sendOrder manda la orden de apertura por una sesion ya abierta.
-func sendOrder(cfg config, tun *rbTunnel, key []byte, wait time.Duration) (int, error) {
-	pkt, err := encryptPacket(key, 0xFE, unlockBody(cfg.pin, 1, 1), 4, 0, 0, 0, 0)
-	if err != nil {
-		return -1, notSent(err)
-	}
-	if err := tun.sendQuii(pkt); err != nil {
-		return -1, notSent(err)
-	}
-	resp, err := waitUnlockReply(tun.incoming(), key, wait)
-	if err != nil {
-		return -1, fmt.Errorf("%w (%s)", err, tun.txState())
-	}
-	log.Printf("open: el timbre contesta % x", resp)
-	return unlockResult(resp)
 }
