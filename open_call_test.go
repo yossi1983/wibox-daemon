@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -26,7 +27,7 @@ func TestOpenWaitsForMedia(t *testing.T) {
 	tr, key := newCallTunnel(t)
 	seq := tr.quiiNextSeq
 	c, _, err := openOnCall(config{pin: "1"}, tr, key, time.Now().Add(5*time.Second), 200*time.Millisecond)
-	if err == nil || !wasNotSent(err) {
+	if !errors.Is(err, errSilentCall) || !wasNotSent(err) {
 		t.Fatalf("err=%v", err)
 	}
 	c.stop()

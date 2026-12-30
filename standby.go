@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -251,7 +252,7 @@ func (l *standbyLink) open(deadline time.Time, dry bool) (int, string, error) {
 	}
 	cfg := l.cfg
 	cfg.dryOpen = dry
-	rc, call, hang, err := openOver(cfg, s, key, encodeDevicePassword(l.token.AuthCode), deadline)
+	rc, call, hang, err := openOver(cfg, s, key, remotePlayPassword(l.token), deadline)
 	log.Printf("open: respuesta en %d ms desde la pulsacion", time.Since(t0).Milliseconds())
 	// Se contesta ya y se cuelga por detras; hasta que cuelgue, el cerrojo
 	// evita que otra apertura choque con esta sesion.
@@ -264,6 +265,11 @@ func (l *standbyLink) open(deadline time.Time, dry bool) (int, string, error) {
 		// enlace montado; si se repite, token o enlace son sospechosos.
 		if err == nil {
 			l.fails = 0
+		} else if errors.Is(err, errSilentCall) {
+			// La contrasena del play caduca y el timbre no avisa: la llamada se
+			// queda muda. El siguiente intento la pide nueva.
+			l.tokenAt = time.Time{}
+			l.token = nil
 		} else if l.fails++; l.fails >= 2 {
 			l.fails = 0
 			l.dropLocked()

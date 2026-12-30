@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -14,6 +15,9 @@ import (
 // openMediaWait es lo que se espera a que la llamada de media antes de darla
 // por perdida y montar otra.
 const openMediaWait = 9 * time.Second
+
+// errSilentCall: el timbre acepto la sesion pero no arranco la llamada.
+var errSilentCall = errors.New("la llamada no dio sonido ni imagen")
 
 // openCall lee una llamada en curso: avisa del primer sonido y de la primera
 // imagen, tira la media y entrega las respuestas a la orden 4.
@@ -105,7 +109,7 @@ func (c *openCall) awaitMedia(wait time.Duration) error {
 	case <-c.done:
 		return notSent(fmt.Errorf("la llamada se corto antes de dar sonido o imagen"))
 	case <-time.After(wait):
-		return notSent(fmt.Errorf("la llamada no dio sonido ni imagen en %s (%s)", wait, c.tun.txState()))
+		return notSent(fmt.Errorf("%w en %s (%s)", errSilentCall, wait.Round(100*time.Millisecond), c.tun.txState()))
 	}
 }
 

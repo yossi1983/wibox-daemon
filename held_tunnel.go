@@ -171,7 +171,7 @@ func (l *standbyLink) dialHeld() (*heldTunnel, error) {
 		return nil, fmt.Errorf("sin peer para el tunel")
 	}
 	tun := newRbTunnel(s.conn, s.probe.peer, s.sessionFlag, []byte(l.token.DataEncodeKey),
-		encodeDevicePassword(l.token.AuthCode), l.cfg.channel, l.cfg.stream)
+		remotePlayPassword(l.token), l.cfg.channel, l.cfg.stream)
 	tun.lastRx, tun.rxStatus = time.Now(), map[uint32]int{}
 	tun.start()
 	h := &heldTunnel{s: s, tun: tun, since: time.Now()}

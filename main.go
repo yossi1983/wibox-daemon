@@ -523,7 +523,7 @@ func (d *daemon) openOnce(deviceID string, deadline time.Time) (int, string, err
 	cfg := d.cfg
 	cfg.deviceID = deviceID
 	cfg.remoteBudget = time.Until(deadline)
-	rc, err := remoteOpen(cfg, d.auth.session, key, password)
+	rc, err := remoteOpen(cfg, d.auth.session, key, remotePlayPassword(token))
 	d.recordOpen(deviceID, "remote", rc, err)
 	return rc, token.Expired, err
 }
