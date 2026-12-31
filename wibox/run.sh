@@ -37,7 +37,7 @@ WIBOX_PLAY_RESENDS="$(value play_resends)"
 WIBOX_VIDEO_ALL_FRAMES="$(value video_all_frames)"
 WIBOX_OPEN_SETTLE="$(value open_settle)"
 WIBOX_OPEN_HOLD="$(value open_hold)"
-WIBOX_OPEN_HOLD="${WIBOX_OPEN_HOLD:-5}"
+WIBOX_OPEN_HOLD="${WIBOX_OPEN_HOLD:-20}"
 export WIBOX_OPEN_HOLD
 WIBOX_TRICKLE_MS="$(value trickle_ms)"
 WIBOX_LOCK_WAIT="$(value lock_wait)"
