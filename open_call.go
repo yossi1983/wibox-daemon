@@ -14,7 +14,7 @@ import (
 
 // openMediaWait es lo que se espera a que la llamada de media antes de darla
 // por perdida y montar otra.
-const openMediaWait = 9 * time.Second
+const openMediaWait = 7 * time.Second
 
 // errSilentCall: el timbre acepto la sesion pero no arranco la llamada.
 var errSilentCall = errors.New("la llamada no dio sonido ni imagen")
@@ -58,10 +58,16 @@ func (c *openCall) read() {
 	defer close(c.done)
 	var buf []byte
 	var sound, picture bool
+	keep := time.NewTicker(liveKeepalive)
+	defer keep.Stop()
 	for {
 		select {
 		case <-c.quit:
 			return
+		case <-keep.C:
+			if err := c.tun.sendQuiiKeepalive(); err != nil {
+				log.Printf("open: keepalive fallido: %v", err)
+			}
 		case chunk, ok := <-c.tun.incoming():
 			if !ok {
 				return
@@ -133,16 +139,6 @@ func (c *openCall) order(wait time.Duration) (int, error) {
 		return -1, fmt.Errorf("el tunel se cerro esperando la respuesta de apertura")
 	case <-time.After(wait):
 		return -1, fmt.Errorf("timeout esperando la respuesta de apertura (%s)", c.tun.txState())
-	}
-}
-
-// pendingPicture devuelve el aviso de primera imagen si aun no ha llegado.
-func (c *openCall) pendingPicture() <-chan struct{} {
-	select {
-	case <-c.picture:
-		return nil
-	default:
-		return c.picture
 	}
 }
 

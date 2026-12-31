@@ -58,13 +58,9 @@ func TestOpenOnFirstSound(t *testing.T) {
 	if d := time.Since(t0); d < 250*time.Millisecond {
 		t.Fatalf("contesto a los %s, antes que el timbre", d)
 	}
-	pic := c.pendingPicture()
-	if pic == nil {
-		t.Fatal("la imagen aun no ha llegado")
-	}
 	tr.quiiIncoming <- videoPkt
 	select {
-	case <-pic:
+	case <-c.picture:
 	case <-time.After(time.Second):
 		t.Fatal("no aviso de la primera imagen")
 	}

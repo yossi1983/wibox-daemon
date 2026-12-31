@@ -39,6 +39,9 @@ type standbyLink struct {
 	liveMu sync.Mutex
 	live   *liveHold
 
+	// restUntil lo protege mu: antes de esa hora una llamada nueva sale muda.
+	restUntil time.Time
+
 	stateMu   sync.Mutex
 	awake     bool
 	awakeAt   time.Time
@@ -237,6 +240,7 @@ func (l *standbyLink) open(deadline time.Time, dry bool) (int, string, error) {
 			return -1, "", notSent(err)
 		}
 	}
+	l.restBell(deadline)
 	// Si en este plazo no contesta nadie, el sospechoso es el enlace: mejor
 	// montarlo de nuevo que gastar en el todo el presupuesto.
 	linkDeadline := time.Now().Add(8 * time.Second)
@@ -261,15 +265,17 @@ func (l *standbyLink) open(deadline time.Time, dry bool) (int, string, error) {
 			holdCall(l.cfg, call, l.publishLive(expired))
 		}
 		hang()
+		if call != nil {
+			l.restUntil = time.Now().Add(callRest)
+		}
 		// Un tropiezo suelto es del rele y el reintento va mas rapido con el
 		// enlace montado; si se repite, token o enlace son sospechosos.
 		if err == nil {
 			l.fails = 0
 		} else if errors.Is(err, errSilentCall) {
-			// La contrasena del play caduca y el timbre no avisa: la llamada se
-			// queda muda. El siguiente intento la pide nueva.
+			// Puede ser la contrasena del play, que caduca sin aviso. Se renueva
+			// por detras: pedirla aqui puede costar un minuto con el cloud mal.
 			l.tokenAt = time.Time{}
-			l.token = nil
 		} else if l.fails++; l.fails >= 2 {
 			l.fails = 0
 			l.dropLocked()
