@@ -41,7 +41,7 @@ options:
   play_resends: 3
   video_all_frames: false
   open_settle: 75
-  open_hold: 20
+  open_hold: 10
   trickle_ms: 20
   lock_wait: 300
   warm_seconds: 180
