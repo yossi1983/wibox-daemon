@@ -6,14 +6,14 @@ import (
 	"time"
 )
 
-// Tras la primera orden la llamada se mantiene y la orden se repite cada poco:
-// el timbre contesta que si a todas, tambien a las que llegan antes de que el
-// portal reaccione, y no hay forma de saber cual abrio. Las pulsaciones nuevas
+// Tras la primera orden la llamada se mantiene y la orden se repite una vez: el
+// timbre contesta que si siempre, tambien si el portal aun no reacciona, y no
+// hay forma de saber cual abrio. Las pulsaciones nuevas
 // entran por la llamada ya abierta.
 
 const (
-	// liveRepeat es cada cuanto se repite la orden durante la llamada.
-	liveRepeat = 2 * time.Second
+	// liveRepeat es cuando se repite la orden durante la llamada.
+	liveRepeat = 5 * time.Second
 	// liveOrderWait es lo que se espera la respuesta en una llamada abierta.
 	liveOrderWait = 3 * time.Second
 	// liveTapHold es lo minimo que sigue la llamada tras una pulsacion.
@@ -32,7 +32,6 @@ type liveHold struct {
 
 	mu     sync.Mutex
 	until  time.Time
-	fails  int
 	closed bool
 }
 
@@ -40,13 +39,11 @@ func newLiveHold(hold time.Duration, order func() (int, error)) *liveHold {
 	return &liveHold{order: order, until: time.Now().Add(hold)}
 }
 
-// send manda la orden. Un fallo suelto se tolera; dos seguidos son una sesion
-// muerta y no tiene sentido retener mas el timbre.
+// send manda la orden. Si no contesta, la sesion esta muerta y no tiene sentido
+// retener mas el timbre.
 func (v *liveHold) send() (int, error) {
 	rc, err := v.order()
-	if err == nil {
-		v.fails = 0
-	} else if v.fails++; v.fails >= 2 {
+	if err != nil {
 		v.closed = true
 	}
 	return rc, err
@@ -69,9 +66,10 @@ func (v *liveHold) tap() (rc int, ok bool, err error) {
 	return rc, true, nil
 }
 
-// wait retiene la llamada hasta que vence, repitiendo la orden cada every.
-func (v *liveHold) wait(every time.Duration) {
-	next := time.Now().Add(every)
+// wait retiene la llamada hasta que vence y repite la orden una vez.
+func (v *liveHold) wait(after time.Duration) {
+	next := time.Now().Add(after)
+	repeated := false
 	for {
 		time.Sleep(50 * time.Millisecond)
 		v.mu.Lock()
@@ -81,11 +79,11 @@ func (v *liveHold) wait(every time.Duration) {
 			v.mu.Unlock()
 			return
 		}
-		if !now.Before(next) {
+		if !repeated && !now.Before(next) {
+			repeated = true
 			if _, err := v.send(); err != nil {
 				log.Printf("open: repeticion sin respuesta: %v", err)
 			}
-			next = time.Now().Add(every)
 		}
 		v.mu.Unlock()
 	}

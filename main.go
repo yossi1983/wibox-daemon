@@ -167,7 +167,7 @@ func loadConfig() config {
 		haStream:       env("WIBOX_HA_STREAM", ""),
 		openCooldown:   time.Duration(cooldown) * time.Second,
 		openSettle:     settle,
-		openHold:       envSeconds("WIBOX_OPEN_HOLD", 20),
+		openHold:       envSeconds("WIBOX_OPEN_HOLD", 10),
 		videoLock:      env("WIBOX_VIDEO_LOCK", ""),
 		remoteBudget:   time.Duration(budget) * time.Second,
 		openBudget:     envSeconds("WIBOX_OPEN_BUDGET", 45),

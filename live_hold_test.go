@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// No se sabe a que segundo reacciona el portal: la orden se repite hasta colgar.
-func TestHoldRepeatsUntilHangUp(t *testing.T) {
+// La orden sale dos veces por llamada, ni una mas, y no se cuelga antes de hora.
+func TestHoldRepeatsOnce(t *testing.T) {
 	var n atomic.Int32
 	v := newLiveHold(700*time.Millisecond, func() (int, error) { n.Add(1); return 0, nil })
 	t0 := time.Now()
@@ -16,7 +16,7 @@ func TestHoldRepeatsUntilHangUp(t *testing.T) {
 	if d := time.Since(t0); d < 700*time.Millisecond {
 		t.Fatalf("colgo a los %s", d)
 	}
-	if n.Load() < 2 {
+	if n.Load() != 1 {
 		t.Fatalf("%d repeticiones", n.Load())
 	}
 	if _, ok, _ := v.tap(); ok {
